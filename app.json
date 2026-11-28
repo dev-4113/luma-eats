@@ -1,0 +1,52 @@
+{
+  "expo": {
+    "name": "Luma Eats",
+    "slug": "luma-eats",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "lumaeats",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "imageWidth": 200,
+      "resizeMode": "contain",
+      "backgroundColor": "#F8F6F2"
+    },
+    "ios": {
+      "bundleIdentifier": "com.devendrakoduru.lumaeats",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.devendrakoduru.lumaeats",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#F5E8DC",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow Luma Eats to use your location to set a delivery address."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Luma Eats to use a photo as your profile picture.",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ]
+    ]
+  }
+}

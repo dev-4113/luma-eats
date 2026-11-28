@@ -1,0 +1,566 @@
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { promisify } = require("node:util");
+
+const scrypt = promisify(crypto.scrypt);
+const SESSION_COOKIE = "recipe_session";
+const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_BODY_BYTES = 16 * 1024;
+const MAX_PROFILE_BODY_BYTES = 800 * 1024;
+const MAX_AVATAR_DATA_URL_LENGTH = 700 * 1024;
+const MAX_AVATAR_BYTES = 500 * 1024;
+const PASSWORD_HASH_BYTES = 64;
+const DEFAULT_DELIVERY_ADDRESS = "Banjara Hills, Hyderabad, Telangana";
+
+const recipes = [
+    {
+        id: "masala-dosa",
+        title: "Masala Dosa",
+        region: "South Indian",
+        state: "Karnataka",
+        description: "Crisp rice crepes wrapped around warmly spiced potatoes, served with coconut chutney.",
+        time: "45 min",
+        difficulty: "Medium",
+        image: "https://images.unsplash.com/photo-1668236543090-82eba5ee5976?auto=format&fit=crop&w=1200&q=85",
+        ingredients: ["4 dosa batter portions", "3 potatoes, boiled", "1 onion, sliced", "1/2 tsp turmeric", "1 tsp mustard seeds", "Curry leaves and oil"],
+        steps: ["Roughly mash the boiled potatoes.", "Temper mustard seeds and curry leaves in oil. Add onion and turmeric; cook until soft.", "Stir in the potatoes and a splash of water, then season to taste.", "Spread batter thinly on a hot pan and cook until crisp. Add potato masala, fold, and serve."]
+    },
+    {
+        id: "palak-paneer",
+        title: "Palak Paneer",
+        region: "North Indian",
+        state: "Punjab",
+        description: "Soft paneer in a gently spiced spinach sauce finished with a little cream.",
+        time: "40 min",
+        difficulty: "Easy",
+        image: "https://images.unsplash.com/photo-1631452180519-c014fe946bc7?auto=format&fit=crop&w=1200&q=85",
+        ingredients: ["400 g spinach", "200 g paneer, cubed", "1 onion, chopped", "2 tomatoes, chopped", "1 tsp ginger-garlic paste", "1/2 tsp cumin", "2 tbsp cream"],
+        steps: ["Blanch spinach briefly, cool, and blend into a smooth puree.", "Toast cumin in a little oil, then cook onion until golden.", "Add ginger-garlic paste and tomatoes; cook until soft. Stir in the spinach and simmer for 8 minutes.", "Add paneer and cream, warm through, and season to taste."]
+    },
+    {
+        id: "lemon-rice",
+        title: "Lemon Rice",
+        region: "South Indian",
+        state: "Tamil Nadu",
+        description: "Bright, tangy rice with peanuts, curry leaves, and a gentle kick of chilli.",
+        time: "25 min",
+        difficulty: "Easy",
+        image: "https://images.unsplash.com/photo-1512058564366-18510be2db19?auto=format&fit=crop&w=1200&q=85",
+        ingredients: ["3 cups cooked rice", "2 tbsp lemon juice", "2 tbsp peanuts", "1 tsp mustard seeds", "1/2 tsp turmeric", "1 dried red chilli", "Curry leaves and oil"],
+        steps: ["Let the cooked rice cool so the grains stay separate.", "Heat oil and toast the peanuts until golden; set aside.", "Temper mustard seeds, chilli, and curry leaves. Stir in turmeric.", "Fold in the rice, peanuts, and lemon juice. Season and serve warm."]
+    },
+    {
+        id: "chana-masala",
+        title: "Chana Masala",
+        region: "North Indian",
+        state: "Punjab",
+        description: "Chickpeas simmered in a tangy tomato gravy with toasted spices.",
+        time: "35 min",
+        difficulty: "Easy",
+        image: "https://images.unsplash.com/photo-1603894584373-5ac82b2ae398?auto=format&fit=crop&w=1200&q=85",
+        ingredients: ["2 cans chickpeas, drained", "1 onion, finely chopped", "2 tomatoes, chopped", "1 tsp ginger, grated", "1 tsp cumin", "1 tsp garam masala", "1 tbsp oil"],
+        steps: ["Warm the oil and toast cumin until fragrant.", "Add onion and cook until soft, then stir in ginger and tomatoes.", "Add garam masala and chickpeas with 1 cup water.", "Simmer for 20 minutes, lightly mash a few chickpeas to thicken, and season."]
+    }
+];
+
+class HttpError extends Error {
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
+
+function readStore(dataFile) {
+    try {
+        const store = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+        if (!store || !Array.isArray(store.users)) {
+            throw new Error("The account data file has an invalid format.");
+        }
+        if (store.sessions !== undefined && !Array.isArray(store.sessions)) {
+            throw new Error("The account session data has an invalid format.");
+        }
+        store.sessions = store.sessions || [];
+        return store;
+    } catch (error) {
+        if (error.code === "ENOENT") {
+            return { users: [], sessions: [] };
+        }
+        throw error;
+    }
+}
+
+function writeStore(dataFile, store) {
+    fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+    const temporaryFile = `${dataFile}.${process.pid}.tmp`;
+    fs.writeFileSync(temporaryFile, JSON.stringify(store, null, 2), { mode: 0o600 });
+    fs.renameSync(temporaryFile, dataFile);
+}
+
+function sendJson(response, status, payload, headers = {}) {
+    response.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        ...headers
+    });
+    response.end(JSON.stringify(payload));
+}
+
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of request) {
+        length += chunk.length;
+        if (length > maxBytes) {
+            throw new HttpError(413, "Request body is too large.");
+        }
+        chunks.push(chunk);
+    }
+    if (!length) {
+        return {};
+    }
+    let body;
+    try {
+        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+        throw new HttpError(400, "Please send a valid JSON object.");
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new HttpError(400, "Please send a JSON object.");
+    }
+    return body;
+}
+
+function safeUser(user) {
+    return {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        address: user.address || DEFAULT_DELIVERY_ADDRESS,
+        avatarDataUrl: user.avatarDataUrl || null
+    };
+}
+
+function sessionCookie(token, maxAge) {
+    const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+    return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
+function requireSameOrigin(request, allowedOrigins) {
+    const origin = request.headers.origin;
+    if (!origin) {
+        return;
+    }
+    let originHost;
+    try {
+        originHost = new URL(origin).host;
+    } catch {
+        throw new HttpError(403, "This request is not allowed.");
+    }
+    if (originHost !== request.headers.host && !allowedOrigins.has(new URL(origin).origin)) {
+        throw new HttpError(403, "This request is not allowed.");
+    }
+}
+
+function getAllowedAppOrigins() {
+    const configured = process.env.APP_ALLOWED_ORIGINS;
+    const origins = configured
+        ? configured.split(",").map((origin) => origin.trim()).filter(Boolean)
+        : [
+            "http://localhost:8081",
+            "http://localhost:8082",
+            "http://localhost:8083",
+            "http://localhost:19006",
+            "http://127.0.0.1:8081",
+            "http://127.0.0.1:8082",
+            "http://127.0.0.1:8083",
+            "http://127.0.0.1:19006"
+        ];
+    return new Set(origins.map((origin) => new URL(origin).origin));
+}
+
+function applyCors(request, response, allowedOrigins) {
+    const origin = request.headers.origin;
+    if (!origin) {
+        return;
+    }
+    let parsedOrigin;
+    try {
+        parsedOrigin = new URL(origin).origin;
+    } catch {
+        throw new HttpError(403, "This request is not allowed.");
+    }
+    const sameOrigin = new URL(origin).host === request.headers.host;
+    if (!sameOrigin && !allowedOrigins.has(parsedOrigin)) {
+        throw new HttpError(403, "This request is not allowed.");
+    }
+    response.setHeader("Access-Control-Allow-Origin", parsedOrigin);
+    response.setHeader("Access-Control-Allow-Credentials", "true");
+    response.setHeader("Vary", "Origin");
+    if (request.method === "OPTIONS") {
+        response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+        response.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    }
+}
+
+function getSessionToken(request) {
+    const cookieHeader = request.headers.cookie || "";
+    const match = cookieHeader.match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([A-Za-z0-9_-]+)`));
+    return match ? match[1] : null;
+}
+
+function hashSessionToken(token) {
+    return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function sendFile(response, filePath, contentType) {
+    response.writeHead(200, {
+        "Content-Type": contentType,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff"
+    });
+    fs.createReadStream(filePath).pipe(response);
+}
+
+function readRecipes(recipesFile) {
+    try {
+        const catalogue = JSON.parse(fs.readFileSync(recipesFile, "utf8"));
+        if (!Array.isArray(catalogue) || catalogue.length === 0 || catalogue.some((recipe) =>
+            !recipe || typeof recipe.id !== "string" || typeof recipe.title !== "string" ||
+            typeof recipe.image !== "string" || !Array.isArray(recipe.ingredients) || !Array.isArray(recipe.steps)
+        )) {
+            throw new Error("The recipe catalogue has an invalid format.");
+        }
+        return catalogue;
+    } catch (error) {
+        if (error.code === "ENOENT") {
+            return recipes;
+        }
+        throw error;
+    }
+}
+
+function createServer({
+    dataFile = process.env.ACCOUNT_DATA_FILE || path.join(__dirname, "data", "accounts.json"),
+    recipesFile = path.join(__dirname, "recipes.json"),
+    serveExpoWeb = process.env.SERVE_EXPO_WEB === "true",
+    webRoot = path.resolve(__dirname, "..", "dist")
+} = {}) {
+    const store = readStore(dataFile);
+    const recipeCatalog = readRecipes(recipesFile);
+    const allowedOrigins = getAllowedAppOrigins();
+    const authAttempts = new Map();
+    const dummySalt = Buffer.alloc(16);
+    const dummyHash = Buffer.alloc(PASSWORD_HASH_BYTES);
+
+    function getAuthenticatedUser(request) {
+        const token = getSessionToken(request);
+        const tokenHash = token && hashSessionToken(token);
+        const sessionIndex = tokenHash
+            ? store.sessions.findIndex((entry) => entry.tokenHash === tokenHash)
+            : -1;
+        const session = sessionIndex >= 0 ? store.sessions[sessionIndex] : null;
+        if (!session) {
+            return null;
+        }
+        if (session.expiresAt <= Date.now()) {
+            store.sessions.splice(sessionIndex, 1);
+            writeStore(dataFile, store);
+            return null;
+        }
+        return store.users.find((user) => user.id === session.userId) || null;
+    }
+
+    function setSession(user, response) {
+        const token = crypto.randomBytes(32).toString("base64url");
+        const now = Date.now();
+        store.sessions = store.sessions.filter((session) => session.expiresAt > now);
+        store.sessions.push({
+            tokenHash: hashSessionToken(token),
+            userId: user.id,
+            expiresAt: now + SESSION_LIFETIME_MS
+        });
+        writeStore(dataFile, store);
+        response.setHeader("Set-Cookie", sessionCookie(token, SESSION_LIFETIME_MS / 1000));
+    }
+
+    function checkAuthRateLimit(request) {
+        const key = request.socket.remoteAddress || "unknown";
+        const now = Date.now();
+        const recent = (authAttempts.get(key) || []).filter((time) => now - time < 15 * 60 * 1000);
+        if (recent.length >= 20) {
+            throw new HttpError(429, "Too many attempts. Please try again later.");
+        }
+        recent.push(now);
+        authAttempts.set(key, recent);
+    }
+
+    const server = http.createServer(async (request, response) => {
+        try {
+            applyCors(request, response, allowedOrigins);
+            if (request.method === "OPTIONS") {
+                response.writeHead(204);
+                response.end();
+                return;
+            }
+            const url = new URL(request.url, "http://localhost");
+            const method = request.method;
+
+            if (url.pathname === "/api/health" && method === "GET") {
+                sendJson(response, 200, { ok: true });
+                return;
+            }
+
+            if (method === "GET" && (
+                url.pathname === "/recipes" ||
+                url.pathname === "/recipes/" ||
+                url.pathname === "/recipes/index.html" ||
+                url.pathname === "/quize%20page.html" ||
+                (!serveExpoWeb && (url.pathname === "/" || url.pathname === "/index.html"))
+            )) {
+                const html = fs.readFileSync(path.join(__dirname, "quize page.html"));
+                response.writeHead(200, {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                    "X-Content-Type-Options": "nosniff"
+                });
+                response.end(html);
+                return;
+            }
+
+            if (serveExpoWeb && method === "GET" && url.pathname === "/index.html") {
+                sendFile(response, path.join(webRoot, "index.html"), "text/html; charset=utf-8");
+                return;
+            }
+
+            if (serveExpoWeb && method === "GET" && !url.pathname.startsWith("/api/")) {
+                let requestedPath;
+                try {
+                    requestedPath = decodeURIComponent(url.pathname);
+                } catch {
+                    throw new HttpError(400, "That page could not be found.");
+                }
+                const resolvedRoot = path.resolve(webRoot);
+                const requestedFile = path.resolve(resolvedRoot, `.${requestedPath}`);
+                if (
+                    requestedFile.startsWith(`${resolvedRoot}${path.sep}`) &&
+                    fs.existsSync(requestedFile) &&
+                    fs.statSync(requestedFile).isFile()
+                ) {
+                    const contentTypes = {
+                        ".css": "text/css; charset=utf-8",
+                        ".html": "text/html; charset=utf-8",
+                        ".ico": "image/x-icon",
+                        ".js": "text/javascript; charset=utf-8",
+                        ".json": "application/json; charset=utf-8",
+                        ".png": "image/png",
+                        ".svg": "image/svg+xml",
+                        ".ttf": "font/ttf",
+                        ".webp": "image/webp",
+                        ".woff": "font/woff",
+                        ".woff2": "font/woff2"
+                    };
+                    const contentType = contentTypes[path.extname(requestedFile)] || "application/octet-stream";
+                    sendFile(response, requestedFile, contentType);
+                    return;
+                }
+                if (!path.extname(requestedFile)) {
+                    sendFile(response, path.join(resolvedRoot, "index.html"), "text/html; charset=utf-8");
+                    return;
+                }
+                throw new HttpError(404, "That page could not be found.");
+            }
+
+            if (serveExpoWeb && method === "GET" && url.pathname === "/") {
+                sendFile(response, path.join(webRoot, "index.html"), "text/html; charset=utf-8");
+                return;
+            }
+
+            if (url.pathname === "/api/me" && method === "GET") {
+                const user = getAuthenticatedUser(request);
+                sendJson(response, 200, { user: user ? safeUser(user) : null });
+                return;
+            }
+
+            if (url.pathname === "/api/signup" && method === "POST") {
+                requireSameOrigin(request, allowedOrigins);
+                checkAuthRateLimit(request);
+                const body = await readJson(request);
+                const name = typeof body.name === "string" ? body.name.trim() : "";
+                const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+                const password = typeof body.password === "string" ? body.password : "";
+                if (!name || name.length > 80) {
+                    throw new HttpError(400, "Please enter a name of 1 to 80 characters.");
+                }
+                if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                    throw new HttpError(400, "Please enter a valid email address.");
+                }
+                if (password.length < 8 || password.length > 128) {
+                    throw new HttpError(400, "Your password must be between 8 and 128 characters.");
+                }
+                if (store.users.some((user) => user.email === email)) {
+                    throw new HttpError(409, "An account with that email already exists. Please sign in instead.");
+                }
+
+                const salt = crypto.randomBytes(16);
+                const hash = await scrypt(password, salt, PASSWORD_HASH_BYTES);
+                const user = {
+                    id: crypto.randomUUID(),
+                    name,
+                    email,
+                    passwordSalt: salt.toString("hex"),
+                    passwordHash: hash.toString("hex"),
+                    favorites: [],
+                    address: DEFAULT_DELIVERY_ADDRESS,
+                    avatarDataUrl: null
+                };
+                store.users.push(user);
+                writeStore(dataFile, store);
+                setSession(user, response);
+                sendJson(response, 201, { user: safeUser(user) });
+                return;
+            }
+
+            if (url.pathname === "/api/login" && method === "POST") {
+                requireSameOrigin(request, allowedOrigins);
+                checkAuthRateLimit(request);
+                const body = await readJson(request);
+                const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+                const password = typeof body.password === "string" ? body.password : "";
+                const user = store.users.find((candidate) => candidate.email === email);
+                const salt = user ? Buffer.from(user.passwordSalt, "hex") : dummySalt;
+                const expectedHash = user ? Buffer.from(user.passwordHash, "hex") : dummyHash;
+                const actualHash = await scrypt(password, salt, PASSWORD_HASH_BYTES);
+                const valid = crypto.timingSafeEqual(actualHash, expectedHash);
+                if (!user || !valid) {
+                    throw new HttpError(401, "Email or password is incorrect.");
+                }
+                setSession(user, response);
+                sendJson(response, 200, {
+                    user: safeUser(user),
+                    welcomeEmail: { status: "not-configured" }
+                });
+                return;
+            }
+
+            if (url.pathname === "/api/logout" && method === "POST") {
+                requireSameOrigin(request, allowedOrigins);
+                const token = getSessionToken(request);
+                if (token) {
+                    const tokenHash = hashSessionToken(token);
+                    const sessionCount = store.sessions.length;
+                    store.sessions = store.sessions.filter((session) => session.tokenHash !== tokenHash);
+                    if (store.sessions.length !== sessionCount) {
+                        writeStore(dataFile, store);
+                    }
+                }
+                sendJson(response, 200, { ok: true }, {
+                    "Set-Cookie": sessionCookie("", 0)
+                });
+                return;
+            }
+
+            if (url.pathname === "/api/profile" && method === "PATCH") {
+                requireSameOrigin(request, allowedOrigins);
+                const user = getAuthenticatedUser(request);
+                if (!user) {
+                    throw new HttpError(401, "Please sign in to update your profile.");
+                }
+                const body = await readJson(request, MAX_PROFILE_BODY_BYTES);
+                const updates = {};
+                if (Object.prototype.hasOwnProperty.call(body, "name")) {
+                    const name = typeof body.name === "string" ? body.name.trim() : "";
+                    if (!name || name.length > 80) {
+                        throw new HttpError(400, "Please enter a name of 1 to 80 characters.");
+                    }
+                    updates.name = name;
+                }
+                if (Object.prototype.hasOwnProperty.call(body, "address")) {
+                    if (typeof body.address !== "string" || !body.address.trim() || body.address.trim().length > 200) {
+                        throw new HttpError(400, "Please enter a delivery address of 1 to 200 characters.");
+                    }
+                    updates.address = body.address.trim();
+                }
+                if (Object.prototype.hasOwnProperty.call(body, "avatarDataUrl")) {
+                    const avatarDataUrl = body.avatarDataUrl;
+                    if (avatarDataUrl === null || avatarDataUrl === "") {
+                        updates.avatarDataUrl = null;
+                    } else if (
+                        typeof avatarDataUrl !== "string" ||
+                        avatarDataUrl.length > MAX_AVATAR_DATA_URL_LENGTH ||
+                        !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(avatarDataUrl) ||
+                        Buffer.byteLength(avatarDataUrl.slice(avatarDataUrl.indexOf(",") + 1), "base64") > MAX_AVATAR_BYTES
+                    ) {
+                        throw new HttpError(400, "Choose a JPEG, PNG, or WebP profile photo under 500 KB.");
+                    } else {
+                        updates.avatarDataUrl = avatarDataUrl;
+                    }
+                }
+                if (Object.keys(updates).length === 0) {
+                    throw new HttpError(400, "Add at least one profile detail to update.");
+                }
+                Object.assign(user, updates);
+                writeStore(dataFile, store);
+                sendJson(response, 200, { user: safeUser(user) });
+                return;
+            }
+
+            if (url.pathname === "/api/recipes" && method === "GET") {
+                const user = getAuthenticatedUser(request);
+                if (!user) {
+                    throw new HttpError(401, "Please sign in to open your recipe book.");
+                }
+                sendJson(response, 200, { recipes: recipeCatalog, favorites: user.favorites });
+                return;
+            }
+
+            const favoriteMatch = url.pathname.match(/^\/api\/favorites\/([a-z0-9-]+)$/);
+            if (favoriteMatch && (method === "PUT" || method === "DELETE")) {
+                requireSameOrigin(request, allowedOrigins);
+                const user = getAuthenticatedUser(request);
+                if (!user) {
+                    throw new HttpError(401, "Please sign in to save recipes.");
+                }
+                const recipeId = favoriteMatch[1];
+                if (!recipeCatalog.some((recipe) => recipe.id === recipeId)) {
+                    throw new HttpError(404, "That recipe could not be found.");
+                }
+                const favorites = new Set(user.favorites);
+                if (method === "PUT") {
+                    favorites.add(recipeId);
+                } else {
+                    favorites.delete(recipeId);
+                }
+                user.favorites = [...favorites];
+                writeStore(dataFile, store);
+                sendJson(response, 200, { favorites: user.favorites });
+                return;
+            }
+
+            if (url.pathname.startsWith("/api/")) {
+                throw new HttpError(404, "That API route could not be found.");
+            }
+            throw new HttpError(404, "That page could not be found.");
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(response, error.status, { error: error.message });
+                return;
+            }
+            console.error("Recipe server request failed:", error);
+            sendJson(response, 500, { error: "The server could not complete that request." });
+        }
+    });
+    return server;
+}
+
+if (require.main === module) {
+    const port = Number(process.env.PORT) || 3001;
+    const server = createServer();
+    server.listen(port, () => {
+        console.log(`The Gathered Table is ready at http://localhost:${port}`);
+    });
+}
+
+module.exports = { createServer };

@@ -1,0 +1,6 @@
+node_modules/
+data/
+.photo-cache.json
+.photo-cache.tmp
+__pycache__/
+*.py[cod]

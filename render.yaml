@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: luma-eats
+    runtime: node
+    plan: 0.5c-512mb
+    buildCommand: npm ci && npm run build:web && npm --prefix recipe-site ci
+    startCommand: node recipe-site/server.js
+    healthCheckPath: /api/health
+    disk:
+      name: luma-account-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: 24.20.0
+      - key: NODE_ENV
+        value: production
+      - key: ACCOUNT_DATA_FILE
+        value: /var/data/accounts.json
+      - key: SERVE_EXPO_WEB
+        value: "true"

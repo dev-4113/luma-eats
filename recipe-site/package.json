@@ -1,0 +1,17 @@
+{
+  "name": "gathered-table-recipe-book",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A login-gated Indian recipe book with persistent local accounts.",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "generate:catalog": "python generate-catalog.py"
+  },
+  "dependencies": {
+    "nodemailer": "^10.4.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
