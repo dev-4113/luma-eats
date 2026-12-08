@@ -4,16 +4,27 @@ const os = require("node:os");
 const path = require("node:path");
 const { afterEach, beforeEach, test } = require("node:test");
 const { createServer } = require("./server");
+const { createWelcomeEmailSender } = require("./welcome-email");
 
 let directory;
 let dataFile;
 let server;
 let baseUrl;
+let welcomeEmailStatus;
+let welcomeEmailRecipients;
 
 beforeEach(async () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), "gathered-table-"));
     dataFile = path.join(directory, "accounts.json");
-    server = createServer({ dataFile });
+    welcomeEmailStatus = "sent";
+    welcomeEmailRecipients = [];
+    server = createServer({
+        dataFile,
+        welcomeEmailSender: async (user) => {
+            welcomeEmailRecipients.push(user.email);
+            return { status: welcomeEmailStatus };
+        }
+    });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -49,7 +60,9 @@ test("signup signs in, stores only a password hash, and protects recipe and favo
         password: "my-secure-pass"
     });
     assert.equal(signup.status, 201);
-    const { user } = await signup.json();
+    const { user, welcomeEmail } = await signup.json();
+    assert.deepEqual(welcomeEmail, { status: "sent" });
+    assert.deepEqual(welcomeEmailRecipients, ["asha@example.com"]);
     assert.equal(user.email, "asha@example.com");
     assert.equal(user.name, "Asha Rao");
     assert.equal(user.address, "Banjara Hills, Hyderabad, Telangana");
@@ -73,6 +86,64 @@ test("signup signs in, stores only a password hash, and protects recipe and favo
     assert.equal(stored.users[0].password, undefined);
     assert.notEqual(stored.users[0].passwordHash, "my-secure-pass");
     assert.deepEqual(stored.users[0].favorites, ["masala-dosa"]);
+});
+
+test("signup remains successful when welcome email delivery fails", async () => {
+    welcomeEmailStatus = "failed";
+    const response = await postJson("/api/signup", {
+        name: "Asha Rao",
+        email: "mail-failure@example.com",
+        password: "my-secure-pass"
+    });
+    const payload = await response.json();
+
+    assert.equal(response.status, 201);
+    assert.deepEqual(payload.welcomeEmail, { status: "failed" });
+    assert.equal(payload.user.email, "mail-failure@example.com");
+});
+
+test("welcome email sender handles missing SMTP settings and sends an inline logo", async () => {
+    const missingConfigurationSender = createWelcomeEmailSender({
+        env: {},
+        createTransport() {
+            throw new Error("Transport must not be created without configuration.");
+        },
+        logger: { error() {} }
+    });
+    assert.deepEqual(await missingConfigurationSender({
+        name: "Asha Rao",
+        email: "asha@example.com"
+    }), { status: "not-configured" });
+
+    let message;
+    const sender = createWelcomeEmailSender({
+        env: {
+            SMTP_HOST: "smtp.example.com",
+            SMTP_PORT: "465",
+            SMTP_USER: "sender",
+            SMTP_PASSWORD: "password",
+            EMAIL_FROM: "Luma Eats <hello@example.com>",
+            PUBLIC_SITE_URL: "https://luma.example/"
+        },
+        createTransport(options) {
+            assert.equal(options.secure, true);
+            return {
+                async sendMail(mail) {
+                    message = mail;
+                }
+            };
+        },
+        logger: { error() {} }
+    });
+    assert.deepEqual(await sender({
+        name: "<Asha&Chef>",
+        email: "asha@example.com"
+    }), { status: "sent" });
+    assert.equal(message.to, "asha@example.com");
+    assert.equal(message.attachments[0].cid, "luma-eats-logo");
+    assert.equal(message.attachments[0].filename, "luma-eats-logo.png");
+    assert.match(message.html, /&lt;Asha&amp;Chef&gt;/);
+    assert.match(message.html, /href="https:\/\/luma\.example\/"/);
 });
 
 test("login rejects incorrect passwords and successful login restores the saved account", async () => {
@@ -286,7 +357,10 @@ test("serves the Luma web export and recipe site on separate paths", async () =>
         assert.match(await asset.text(), /console\.log/);
 
         const recipeSite = await fetch(`${webBaseUrl}/recipes`);
-        assert.match(await recipeSite.text(), /The Gathered Table/);
+        const recipeHtml = await recipeSite.text();
+        assert.match(recipeHtml, /The Gathered Table/);
+        assert.match(recipeHtml, /data-delivery-link/);
+        assert.match(recipeHtml, /Order with Luma Eats/);
 
         const health = await fetch(`${webBaseUrl}/api/health`);
         assert.deepEqual(await health.json(), { ok: true });

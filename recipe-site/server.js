@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { promisify } = require("node:util");
+const { createWelcomeEmailSender } = require("./welcome-email");
 
 const scrypt = promisify(crypto.scrypt);
 const SESSION_COOKIE = "recipe_session";
@@ -96,6 +97,216 @@ function writeStore(dataFile, store) {
     const temporaryFile = `${dataFile}.${process.pid}.tmp`;
     fs.writeFileSync(temporaryFile, JSON.stringify(store, null, 2), { mode: 0o600 });
     fs.renameSync(temporaryFile, dataFile);
+}
+
+class FileAccountStore {
+    constructor(dataFile) {
+        this.dataFile = dataFile;
+        this.store = readStore(dataFile);
+    }
+
+    async initialize() {}
+
+    async findUserByEmail(email) {
+        return this.store.users.find((user) => user.email === email) || null;
+    }
+
+    async findAuthenticatedUser(tokenHash) {
+        const sessionIndex = this.store.sessions.findIndex((entry) => entry.tokenHash === tokenHash);
+        const session = sessionIndex >= 0 ? this.store.sessions[sessionIndex] : null;
+        if (!session) {
+            return null;
+        }
+        if (session.expiresAt <= Date.now()) {
+            this.store.sessions.splice(sessionIndex, 1);
+            writeStore(this.dataFile, this.store);
+            return null;
+        }
+        return this.store.users.find((user) => user.id === session.userId) || null;
+    }
+
+    async createUser(user) {
+        if (this.store.users.some((candidate) => candidate.email === user.email)) {
+            const error = new Error("An account with that email already exists.");
+            error.code = "EMAIL_EXISTS";
+            throw error;
+        }
+        this.store.users.push(user);
+        writeStore(this.dataFile, this.store);
+    }
+
+    async saveSession(session) {
+        const now = Date.now();
+        this.store.sessions = this.store.sessions.filter((entry) => entry.expiresAt > now);
+        this.store.sessions.push(session);
+        writeStore(this.dataFile, this.store);
+    }
+
+    async deleteSession(tokenHash) {
+        const sessionCount = this.store.sessions.length;
+        this.store.sessions = this.store.sessions.filter((entry) => entry.tokenHash !== tokenHash);
+        if (this.store.sessions.length !== sessionCount) {
+            writeStore(this.dataFile, this.store);
+        }
+    }
+
+    async updateUser(userId, updates) {
+        const user = this.store.users.find((candidate) => candidate.id === userId);
+        if (!user) {
+            return null;
+        }
+        Object.assign(user, updates);
+        writeStore(this.dataFile, this.store);
+        return user;
+    }
+
+    async updateFavorites(userId, favorites) {
+        const user = this.store.users.find((candidate) => candidate.id === userId);
+        if (!user) {
+            return null;
+        }
+        user.favorites = favorites;
+        writeStore(this.dataFile, this.store);
+        return user;
+    }
+}
+
+class NeonAccountStore {
+    constructor(sql) {
+        this.sql = sql;
+        this.initialization = null;
+    }
+
+    async initialize() {
+        if (!this.initialization) {
+            this.initialization = (async () => {
+                await this.sql`
+                    CREATE TABLE IF NOT EXISTS luma_users (
+                        id text PRIMARY KEY,
+                        name text NOT NULL,
+                        email text NOT NULL UNIQUE,
+                        password_salt text NOT NULL,
+                        password_hash text NOT NULL,
+                        favorites jsonb NOT NULL DEFAULT '[]'::jsonb,
+                        address text NOT NULL,
+                        avatar_data_url text
+                    )
+                `;
+                await this.sql`
+                    CREATE TABLE IF NOT EXISTS luma_sessions (
+                        token_hash text PRIMARY KEY,
+                        user_id text NOT NULL REFERENCES luma_users(id) ON DELETE CASCADE,
+                        expires_at timestamptz NOT NULL
+                    )
+                `;
+            })().catch((error) => {
+                this.initialization = null;
+                throw error;
+            });
+        }
+        await this.initialization;
+    }
+
+    userFromRow(row) {
+        if (!row) {
+            return null;
+        }
+        return {
+            id: row.id,
+            name: row.name,
+            email: row.email,
+            passwordSalt: row.password_salt,
+            passwordHash: row.password_hash,
+            favorites: Array.isArray(row.favorites) ? row.favorites : [],
+            address: row.address,
+            avatarDataUrl: row.avatar_data_url
+        };
+    }
+
+    async findUserByEmail(email) {
+        await this.initialize();
+        const rows = await this.sql`
+            SELECT id, name, email, password_salt, password_hash, favorites, address, avatar_data_url
+            FROM luma_users WHERE email = ${email} LIMIT 1
+        `;
+        return this.userFromRow(rows[0]);
+    }
+
+    async findAuthenticatedUser(tokenHash) {
+        await this.initialize();
+        const rows = await this.sql`
+            SELECT u.id, u.name, u.email, u.password_salt, u.password_hash,
+                   u.favorites, u.address, u.avatar_data_url
+            FROM luma_sessions s
+            JOIN luma_users u ON u.id = s.user_id
+            WHERE s.token_hash = ${tokenHash} AND s.expires_at > NOW()
+            LIMIT 1
+        `;
+        if (rows.length === 0) {
+            await this.sql`DELETE FROM luma_sessions WHERE token_hash = ${tokenHash} AND expires_at <= NOW()`;
+            return null;
+        }
+        return this.userFromRow(rows[0]);
+    }
+
+    async createUser(user) {
+        await this.initialize();
+        await this.sql`
+            INSERT INTO luma_users
+                (id, name, email, password_salt, password_hash, favorites, address, avatar_data_url)
+            VALUES
+                (${user.id}, ${user.name}, ${user.email}, ${user.passwordSalt}, ${user.passwordHash},
+                 ${JSON.stringify(user.favorites)}::jsonb, ${user.address}, ${user.avatarDataUrl})
+        `;
+    }
+
+    async saveSession(session) {
+        await this.initialize();
+        await this.sql`DELETE FROM luma_sessions WHERE expires_at <= NOW()`;
+        await this.sql`
+            INSERT INTO luma_sessions (token_hash, user_id, expires_at)
+            VALUES (${session.tokenHash}, ${session.userId}, ${new Date(session.expiresAt)})
+        `;
+    }
+
+    async deleteSession(tokenHash) {
+        await this.initialize();
+        await this.sql`DELETE FROM luma_sessions WHERE token_hash = ${tokenHash}`;
+    }
+
+    async updateUser(userId, updates) {
+        await this.initialize();
+        const hasName = Object.prototype.hasOwnProperty.call(updates, "name");
+        const hasAddress = Object.prototype.hasOwnProperty.call(updates, "address");
+        const hasAvatar = Object.prototype.hasOwnProperty.call(updates, "avatarDataUrl");
+        const rows = await this.sql`
+            UPDATE luma_users SET
+                name = CASE WHEN ${hasName} THEN ${updates.name || null} ELSE name END,
+                address = CASE WHEN ${hasAddress} THEN ${updates.address || null} ELSE address END,
+                avatar_data_url = CASE WHEN ${hasAvatar} THEN ${updates.avatarDataUrl || null} ELSE avatar_data_url END
+            WHERE id = ${userId}
+            RETURNING id, name, email, password_salt, password_hash, favorites, address, avatar_data_url
+        `;
+        return this.userFromRow(rows[0]);
+    }
+
+    async updateFavorites(userId, favorites) {
+        await this.initialize();
+        const rows = await this.sql`
+            UPDATE luma_users SET favorites = ${JSON.stringify(favorites)}::jsonb
+            WHERE id = ${userId}
+            RETURNING id, name, email, password_salt, password_hash, favorites, address, avatar_data_url
+        `;
+        return this.userFromRow(rows[0]);
+    }
+}
+
+function createAccountStore(dataFile) {
+    if (process.env.DATABASE_URL) {
+        const { neon } = require("@neondatabase/serverless");
+        return new NeonAccountStore(neon(process.env.DATABASE_URL));
+    }
+    return new FileAccountStore(dataFile);
 }
 
 function sendJson(response, status, payload, headers = {}) {
@@ -246,43 +457,30 @@ function createServer({
     dataFile = process.env.ACCOUNT_DATA_FILE || path.join(__dirname, "data", "accounts.json"),
     recipesFile = path.join(__dirname, "recipes.json"),
     serveExpoWeb = process.env.SERVE_EXPO_WEB === "true",
-    webRoot = path.resolve(__dirname, "..", "dist")
+    webRoot = path.resolve(__dirname, "..", "dist"),
+    welcomeEmailSender = createWelcomeEmailSender()
 } = {}) {
-    const store = readStore(dataFile);
+    const accountStore = createAccountStore(dataFile);
     const recipeCatalog = readRecipes(recipesFile);
     const allowedOrigins = getAllowedAppOrigins();
     const authAttempts = new Map();
     const dummySalt = Buffer.alloc(16);
     const dummyHash = Buffer.alloc(PASSWORD_HASH_BYTES);
 
-    function getAuthenticatedUser(request) {
+    async function getAuthenticatedUser(request) {
         const token = getSessionToken(request);
         const tokenHash = token && hashSessionToken(token);
-        const sessionIndex = tokenHash
-            ? store.sessions.findIndex((entry) => entry.tokenHash === tokenHash)
-            : -1;
-        const session = sessionIndex >= 0 ? store.sessions[sessionIndex] : null;
-        if (!session) {
-            return null;
-        }
-        if (session.expiresAt <= Date.now()) {
-            store.sessions.splice(sessionIndex, 1);
-            writeStore(dataFile, store);
-            return null;
-        }
-        return store.users.find((user) => user.id === session.userId) || null;
+        return tokenHash ? accountStore.findAuthenticatedUser(tokenHash) : null;
     }
 
-    function setSession(user, response) {
+    async function setSession(user, response) {
         const token = crypto.randomBytes(32).toString("base64url");
         const now = Date.now();
-        store.sessions = store.sessions.filter((session) => session.expiresAt > now);
-        store.sessions.push({
+        await accountStore.saveSession({
             tokenHash: hashSessionToken(token),
             userId: user.id,
             expiresAt: now + SESSION_LIFETIME_MS
         });
-        writeStore(dataFile, store);
         response.setHeader("Set-Cookie", sessionCookie(token, SESSION_LIFETIME_MS / 1000));
     }
 
@@ -305,6 +503,7 @@ function createServer({
                 response.end();
                 return;
             }
+            await accountStore.initialize();
             const url = new URL(request.url, "http://localhost");
             const method = request.method;
 
@@ -379,7 +578,7 @@ function createServer({
             }
 
             if (url.pathname === "/api/me" && method === "GET") {
-                const user = getAuthenticatedUser(request);
+                const user = await getAuthenticatedUser(request);
                 sendJson(response, 200, { user: user ? safeUser(user) : null });
                 return;
             }
@@ -400,7 +599,7 @@ function createServer({
                 if (password.length < 8 || password.length > 128) {
                     throw new HttpError(400, "Your password must be between 8 and 128 characters.");
                 }
-                if (store.users.some((user) => user.email === email)) {
+                if (await accountStore.findUserByEmail(email)) {
                     throw new HttpError(409, "An account with that email already exists. Please sign in instead.");
                 }
 
@@ -416,10 +615,17 @@ function createServer({
                     address: DEFAULT_DELIVERY_ADDRESS,
                     avatarDataUrl: null
                 };
-                store.users.push(user);
-                writeStore(dataFile, store);
-                setSession(user, response);
-                sendJson(response, 201, { user: safeUser(user) });
+                try {
+                    await accountStore.createUser(user);
+                } catch (error) {
+                    if (error.code === "EMAIL_EXISTS" || error.code === "23505") {
+                        throw new HttpError(409, "An account with that email already exists. Please sign in instead.");
+                    }
+                    throw error;
+                }
+                await setSession(user, response);
+                const welcomeEmail = await welcomeEmailSender(user);
+                sendJson(response, 201, { user: safeUser(user), welcomeEmail });
                 return;
             }
 
@@ -429,7 +635,7 @@ function createServer({
                 const body = await readJson(request);
                 const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
                 const password = typeof body.password === "string" ? body.password : "";
-                const user = store.users.find((candidate) => candidate.email === email);
+                const user = await accountStore.findUserByEmail(email);
                 const salt = user ? Buffer.from(user.passwordSalt, "hex") : dummySalt;
                 const expectedHash = user ? Buffer.from(user.passwordHash, "hex") : dummyHash;
                 const actualHash = await scrypt(password, salt, PASSWORD_HASH_BYTES);
@@ -437,11 +643,8 @@ function createServer({
                 if (!user || !valid) {
                     throw new HttpError(401, "Email or password is incorrect.");
                 }
-                setSession(user, response);
-                sendJson(response, 200, {
-                    user: safeUser(user),
-                    welcomeEmail: { status: "not-configured" }
-                });
+                await setSession(user, response);
+                sendJson(response, 200, { user: safeUser(user) });
                 return;
             }
 
@@ -449,12 +652,7 @@ function createServer({
                 requireSameOrigin(request, allowedOrigins);
                 const token = getSessionToken(request);
                 if (token) {
-                    const tokenHash = hashSessionToken(token);
-                    const sessionCount = store.sessions.length;
-                    store.sessions = store.sessions.filter((session) => session.tokenHash !== tokenHash);
-                    if (store.sessions.length !== sessionCount) {
-                        writeStore(dataFile, store);
-                    }
+                    await accountStore.deleteSession(hashSessionToken(token));
                 }
                 sendJson(response, 200, { ok: true }, {
                     "Set-Cookie": sessionCookie("", 0)
@@ -464,7 +662,7 @@ function createServer({
 
             if (url.pathname === "/api/profile" && method === "PATCH") {
                 requireSameOrigin(request, allowedOrigins);
-                const user = getAuthenticatedUser(request);
+                const user = await getAuthenticatedUser(request);
                 if (!user) {
                     throw new HttpError(401, "Please sign in to update your profile.");
                 }
@@ -501,14 +699,13 @@ function createServer({
                 if (Object.keys(updates).length === 0) {
                     throw new HttpError(400, "Add at least one profile detail to update.");
                 }
-                Object.assign(user, updates);
-                writeStore(dataFile, store);
-                sendJson(response, 200, { user: safeUser(user) });
+                const updatedUser = await accountStore.updateUser(user.id, updates);
+                sendJson(response, 200, { user: safeUser(updatedUser) });
                 return;
             }
 
             if (url.pathname === "/api/recipes" && method === "GET") {
-                const user = getAuthenticatedUser(request);
+                const user = await getAuthenticatedUser(request);
                 if (!user) {
                     throw new HttpError(401, "Please sign in to open your recipe book.");
                 }
@@ -519,7 +716,7 @@ function createServer({
             const favoriteMatch = url.pathname.match(/^\/api\/favorites\/([a-z0-9-]+)$/);
             if (favoriteMatch && (method === "PUT" || method === "DELETE")) {
                 requireSameOrigin(request, allowedOrigins);
-                const user = getAuthenticatedUser(request);
+                const user = await getAuthenticatedUser(request);
                 if (!user) {
                     throw new HttpError(401, "Please sign in to save recipes.");
                 }
@@ -533,9 +730,8 @@ function createServer({
                 } else {
                     favorites.delete(recipeId);
                 }
-                user.favorites = [...favorites];
-                writeStore(dataFile, store);
-                sendJson(response, 200, { favorites: user.favorites });
+                const updatedUser = await accountStore.updateFavorites(user.id, [...favorites]);
+                sendJson(response, 200, { favorites: updatedUser.favorites });
                 return;
             }
 

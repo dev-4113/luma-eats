@@ -9,6 +9,7 @@
     "generate:catalog": "python generate-catalog.py"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "nodemailer": "^10.4.0"
   },
   "engines": {

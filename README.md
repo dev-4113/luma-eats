@@ -57,6 +57,36 @@ Local account records are stored in `recipe-site/data/accounts.json` and are
 excluded from version control. The recipe website and app use the same account.
 On Render, account records and login sessions are stored on the persistent disk.
 
+## Vercel deployment
+
+Vercel serves the Expo web export and routes `/recipes` and `/api/*` to the
+Node.js function in `api/index.js`. Account records and sessions use Neon
+Postgres; the function creates its tables automatically on first use. Vercel's
+function filesystem is not persistent, so the API returns an explicit
+configuration error until `DATABASE_URL` is set.
+
+1. Create a Neon Postgres database and copy its pooled connection string.
+2. Import this repository into Vercel, using the repository root as the project
+   root. The build command and output directory are defined in `vercel.json`.
+   To connect this code to the existing Vercel project instead, use that
+   project's Settings → Git page and select the private repository. Vercel
+   will deploy pushes to its production branch and create preview deployments
+   for pull requests.
+3. Add `DATABASE_URL` as a Vercel environment variable for Production (and
+   Preview if you want account testing there), then redeploy.
+4. Visit `/api/health` and `/recipes` on the deployed domain, then create an
+   account. Passwords are stored as scrypt hashes; sessions use secure,
+   HttpOnly cookies.
+5. To deliver branded welcome emails on signup, add `SMTP_HOST`, `SMTP_PORT`,
+   `SMTP_USER`, `SMTP_PASSWORD`, and `EMAIL_FROM` as Vercel environment
+   variables. Set `PUBLIC_SITE_URL` to the deployed website URL if it differs
+   from the production default. Until SMTP is configured, account creation
+   still succeeds and the recipe site reports that email delivery is pending.
+
+Do not commit the Neon connection string or add it to source files. Local
+development continues to use `recipe-site/data/accounts.json` when
+`DATABASE_URL` is not set.
+
 ## Recipe collection
 
 The website contains a curated 200-dish starter collection from six Indian

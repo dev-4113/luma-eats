@@ -151,6 +151,9 @@ type ApiPayload = {
     address?: string;
     avatarDataUrl?: string | null;
   };
+  welcomeEmail?: {
+    status: 'sent' | 'not-configured' | 'failed';
+  };
   error?: string;
 };
 
@@ -202,6 +205,7 @@ export default function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [authError, setAuthError] = useState('');
+  const [signupNotice, setSignupNotice] = useState('');
   const [profileError, setProfileError] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -495,6 +499,15 @@ export default function App() {
       setPassword('');
       setSignedIn(true);
       setAuthError('');
+      if (authMode === 'signup') {
+        setSignupNotice(result.welcomeEmail?.status === 'sent'
+          ? 'Welcome! A greeting email is on its way to your inbox.'
+          : result.welcomeEmail?.status === 'not-configured'
+            ? 'Account created. Greeting emails are not configured yet.'
+            : 'Account created, but the greeting email could not be sent.');
+      } else {
+        setSignupNotice('');
+      }
     } catch (error) {
       setAuthError(accountErrorMessage(error));
     } finally {
@@ -509,6 +522,7 @@ export default function App() {
       setAuthMode('login');
       setPassword('');
       setAuthError('');
+      setSignupNotice('');
     } catch (error) {
       Alert.alert('Could not sign out', error instanceof Error ? error.message : 'Please try again.');
     }
@@ -748,6 +762,23 @@ export default function App() {
               </View>
               <Text style={styles.brandSubtitle}>A little more delicious.</Text>
             </View>
+
+            {!!signupNotice && (
+             <View style={styles.signupNotice} accessibilityRole="alert">
+               <View style={styles.signupNoticeCopy}>
+                 <Ionicons name="mail-outline" size={18} color={colors.coral} />
+                 <Text style={styles.signupNoticeText}>{signupNotice}</Text>
+               </View>
+               <Pressable
+                 accessibilityRole="button"
+                 accessibilityLabel="Dismiss welcome email message"
+                 onPress={() => setSignupNotice('')}
+                 hitSlop={10}
+               >
+                 <Ionicons name="close" size={18} color={colors.muted} />
+               </Pressable>
+             </View>
+            )}
 
             <View style={[styles.heroWrap, isWideScreen && styles.wideHeroWrap]}>
               <ImageBackground
@@ -1650,6 +1681,30 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: 12,
     letterSpacing: 0.1,
+  },
+  signupNotice: {
+    marginHorizontal: 20,
+    marginTop: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 14,
+    backgroundColor: '#F8EEE7',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  signupNoticeCopy: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  signupNoticeText: {
+    flex: 1,
+    color: colors.ink,
+    fontSize: 12,
+    lineHeight: 17,
   },
   heroWrap: {
     height: 285,

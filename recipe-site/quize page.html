@@ -278,6 +278,21 @@
             color: var(--green);
         }
 
+        .auth-delivery-link {
+            display: flex;
+            justify-content: center;
+            gap: 6px;
+            margin-top: 17px;
+            color: var(--green-deep);
+            font-size: 11px;
+            font-weight: 650;
+            text-decoration: none;
+        }
+
+        .auth-delivery-link:hover {
+            text-decoration: underline;
+        }
+
         .app-shell {
             width: min(1370px, 100%);
             min-height: 100vh;
@@ -324,6 +339,27 @@
             border: 1px solid rgba(74, 91, 75, 0.08);
             border-radius: 16px;
             background: rgba(48, 64, 48, 0.055);
+        }
+
+        .delivery-link {
+            display: inline-flex;
+            min-height: 38px;
+            flex: 0 0 auto;
+            align-items: center;
+            justify-content: center;
+            padding: 0 12px;
+            border: 1px solid rgba(53, 91, 72, 0.15);
+            border-radius: 11px;
+            background: rgba(255, 255, 255, 0.67);
+            color: var(--green-deep);
+            font-size: 11px;
+            font-weight: 650;
+            text-decoration: none;
+            white-space: nowrap;
+        }
+
+        .delivery-link:hover {
+            background: white;
         }
 
         .nav-chip {
@@ -1237,6 +1273,11 @@
                 overflow-x: auto;
             }
 
+            .delivery-link {
+                order: 4;
+                flex: 1 0 100%;
+            }
+
             .nav-chip {
                 flex: 0 0 auto;
                 min-height: 30px;
@@ -1453,6 +1494,7 @@
 
             <p class="auth-message" id="auth-message" role="status" aria-live="polite"></p>
             <p class="privacy-note"><span aria-hidden="true">✳</span> Your password is stored as a secure hash on this server.</p>
+            <a class="auth-delivery-link" data-delivery-link href="/">Looking for a meal? Explore Luma Eats <span aria-hidden="true">→</span></a>
         </section>
     </main>
 
@@ -1463,6 +1505,7 @@
                 <span>The Gathered Table</span>
             </a>
             <nav class="nav-segment" id="region-nav" aria-label="Recipe collections"></nav>
+            <a class="delivery-link" data-delivery-link href="/">Order with Luma Eats <span aria-hidden="true">→</span></a>
             <div class="user-menu">
                 <span class="user-avatar" id="user-avatar" aria-hidden="true">G</span>
                 <span class="user-name" id="user-name"></span>
@@ -1577,6 +1620,11 @@
         const appShell = document.getElementById("app-shell");
         const authMessage = document.getElementById("auth-message");
         const appMessage = document.getElementById("app-message");
+        const isLocalRecipeServer = ["localhost", "127.0.0.1"].includes(location.hostname) && location.port === "3001";
+        const deliveryUrl = isLocalRecipeServer ? `${location.protocol}//${location.hostname}:8081` : "/";
+        document.querySelectorAll("[data-delivery-link]").forEach((link) => {
+            link.href = deliveryUrl;
+        });
         const loginTab = document.getElementById("login-tab");
         const signupTab = document.getElementById("signup-tab");
         const loginForm = document.getElementById("login-panel");
@@ -2038,13 +2086,7 @@
                     })
                 });
                 await loadApp(result.user);
-                if (result.welcomeEmail.status === "sent") {
-                    setAppMessage(`A welcome email has been sent to ${result.user.email}.`, "success");
-                } else if (result.welcomeEmail.status === "not-configured") {
-                    setAppMessage("Signed in successfully.", "success");
-                } else {
-                    setAppMessage(`Signed in successfully, but we couldn't send a welcome email to ${result.user.email}. Please check the server's SMTP settings.`, "error");
-                }
+                setAppMessage("Signed in successfully.", "success");
             } catch (error) {
                 setAuthMessage(error.status === undefined
                     ? "Could not reach the recipe server. Start it with npm start, then try again."
@@ -2069,6 +2111,13 @@
                     })
                 });
                 await loadApp(result.user);
+                if (result.welcomeEmail.status === "sent") {
+                    setAppMessage(`A welcome email has been sent to ${result.user.email}.`, "success");
+                } else if (result.welcomeEmail.status === "not-configured") {
+                    setAppMessage("Your account is ready. Greeting emails haven't been configured yet.", "error");
+                } else {
+                    setAppMessage("Your account is ready, but the greeting email couldn't be sent.", "error");
+                }
             } catch (error) {
                 setAuthMessage(error.status === undefined
                     ? "Could not reach the recipe server. Start it with npm start, then try again."

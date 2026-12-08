@@ -1,0 +1,24 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm ci && npm --prefix recipe-site ci && npm run build:web",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "/api/index?__route=/api/:path*"
+    },
+    {
+      "source": "/recipes",
+      "destination": "/api/index?__route=/recipes"
+    },
+    {
+      "source": "/recipes/",
+      "destination": "/api/index?__route=/recipes/"
+    }
+  ],
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "{recipe-site/**/*,assets/icon.png}"
+    }
+  }
+}
