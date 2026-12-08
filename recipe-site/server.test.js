@@ -361,6 +361,7 @@ test("serves the Luma web export and recipe site on separate paths", async () =>
         assert.match(recipeHtml, /The Gathered Table/);
         assert.match(recipeHtml, /data-delivery-link/);
         assert.match(recipeHtml, /Order with Luma Eats/);
+        assert.match(recipeHtml, /\.user-avatar\s*\{[^}]*background-position:\s*center;[^}]*background-size:\s*cover;/);
 
         const health = await fetch(`${webBaseUrl}/api/health`);
         assert.deepEqual(await health.json(), { ok: true });
