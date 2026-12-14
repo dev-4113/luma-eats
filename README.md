@@ -86,11 +86,11 @@ configuration error until `DATABASE_URL` is set.
 4. Visit `/api/health` and `/recipes` on the deployed domain, then create an
    account. Passwords are stored as scrypt hashes; sessions use secure,
    HttpOnly cookies.
-5. To deliver branded welcome emails on signup, add `SMTP_HOST`, `SMTP_PORT`,
-   `SMTP_USER`, `SMTP_PASSWORD`, and `EMAIL_FROM` as Vercel environment
-   variables. Set `PUBLIC_SITE_URL` to the deployed website URL if it differs
-   from the production default. Until SMTP is configured, account creation
-   still succeeds and the recipe site reports that email delivery is pending.
+5. To deliver welcome emails and password-reset verification codes, add
+   `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `EMAIL_FROM` as
+   Vercel environment variables. Set `PUBLIC_SITE_URL` to the deployed website
+   URL if it differs from the production default. Password-reset codes expire
+   after 10 minutes and are limited to five verification attempts.
 6. To enable Google sign-in, add `GOOGLE_CLIENT_ID` as a Vercel Production
    environment variable and add the deployed origin to the Google OAuth
    client's authorized JavaScript origins, then redeploy.

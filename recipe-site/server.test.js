@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { afterEach, beforeEach, test } = require("node:test");
 const { createServer } = require("./server");
-const { createWelcomeEmailSender } = require("./welcome-email");
+const { createPasswordResetEmailSender, createWelcomeEmailSender } = require("./welcome-email");
 
 let directory;
 let dataFile;
@@ -13,12 +13,16 @@ let baseUrl;
 let welcomeEmailStatus;
 let welcomeEmailRecipients;
 let googleIdentity;
+let passwordResetCode;
+let passwordResetRecipients;
 
 beforeEach(async () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), "gathered-table-"));
     dataFile = path.join(directory, "accounts.json");
     welcomeEmailStatus = "sent";
     welcomeEmailRecipients = [];
+    passwordResetCode = null;
+    passwordResetRecipients = [];
     googleIdentity = {
         sub: "google-account-1",
         email: "google@example.com",
@@ -38,6 +42,11 @@ beforeEach(async () => {
         welcomeEmailSender: async (user) => {
             welcomeEmailRecipients.push(user.email);
             return { status: welcomeEmailStatus };
+        },
+        passwordResetEmailSender: async (user, code) => {
+            passwordResetRecipients.push(user.email);
+            passwordResetCode = code;
+            return { status: "sent" };
         }
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -125,6 +134,7 @@ test("welcome email sender handles missing SMTP settings and sends an inline log
         },
         logger: { error() {} }
     });
+
     assert.deepEqual(await missingConfigurationSender({
         name: "Asha Rao",
         email: "asha@example.com"
@@ -161,6 +171,46 @@ test("welcome email sender handles missing SMTP settings and sends an inline log
     assert.match(message.html, /href="https:\/\/luma\.example\/"/);
 });
 
+test("password reset email sender delivers a verification code and reports missing SMTP configuration", async () => {
+    const unconfiguredSender = createPasswordResetEmailSender({
+        env: {},
+        createTransport() {
+            throw new Error("Transport must not be created without configuration.");
+        },
+        logger: { error() {} }
+    });
+    assert.equal(unconfiguredSender.isConfigured(), false);
+    assert.deepEqual(await unconfiguredSender({ email: "asha@example.com" }, "123456"), {
+        status: "not-configured"
+    });
+
+    let message;
+    const sender = createPasswordResetEmailSender({
+        env: {
+            SMTP_HOST: "smtp.example.com",
+            SMTP_PORT: "465",
+            SMTP_USER: "sender",
+            SMTP_PASSWORD: "password",
+            EMAIL_FROM: "Luma Eats <hello@example.com>"
+        },
+        createTransport(options) {
+            assert.equal(options.secure, true);
+            return {
+                async sendMail(mail) {
+                    message = mail;
+                }
+            };
+        },
+        logger: { error() {} }
+    });
+    assert.equal(sender.isConfigured(), true);
+    assert.deepEqual(await sender({ email: "asha@example.com" }, "123456"), { status: "sent" });
+    assert.equal(message.to, "asha@example.com");
+    assert.match(message.subject, /password reset code/i);
+    assert.match(message.text, /123456/);
+    assert.match(message.html, /123456/);
+});
+
 test("login rejects incorrect passwords and successful login restores the saved account", async () => {
     await postJson("/api/signup", {
         name: "Sam",
@@ -183,6 +233,80 @@ test("login rejects incorrect passwords and successful login restores the saved 
     assert.equal((await login.json()).user.email, "sam@example.com");
     const session = await fetch(`${baseUrl}/api/me`, { headers: { Cookie: sessionFrom(login) } });
     assert.equal((await session.json()).user.name, "Sam");
+});
+
+test("email verification resets a password and revokes existing sessions", async () => {
+    const signup = await postJson("/api/signup", {
+        name: "Asha Rao",
+        email: "reset@example.com",
+        password: "original-password"
+    });
+    const existingCookie = sessionFrom(signup);
+
+    const request = await postJson("/api/password-reset/request", { email: "RESET@example.com" });
+    assert.equal(request.status, 200);
+    assert.deepEqual(await request.json(), {
+        message: "If an account exists for that email, a reset code will be sent. Check your inbox and spam folder; if it does not arrive, wait a minute before trying again."
+    });
+    assert.match(passwordResetCode, /^\d{6}$/);
+    assert.deepEqual(passwordResetRecipients, ["reset@example.com"]);
+    const storedReset = JSON.parse(fs.readFileSync(dataFile, "utf8")).passwordResets[0];
+    assert.equal(storedReset.code, undefined);
+    assert.equal(storedReset.codeHash.length, 64);
+
+    const reset = await postJson("/api/password-reset/confirm", {
+        email: "reset@example.com",
+        code: passwordResetCode,
+        password: "new-password-123"
+    });
+    assert.equal(reset.status, 200);
+    assert.match((await reset.json()).message, /Please sign in/);
+    const revokedSession = await fetch(`${baseUrl}/api/me`, { headers: { Cookie: existingCookie } });
+    assert.equal((await revokedSession.json()).user, null);
+
+    const oldLogin = await postJson("/api/login", {
+        email: "reset@example.com",
+        password: "original-password"
+    });
+    assert.equal(oldLogin.status, 401);
+    const newLogin = await postJson("/api/login", {
+        email: "reset@example.com",
+        password: "new-password-123"
+    });
+    assert.equal(newLogin.status, 200);
+});
+
+test("password reset does not reveal unknown email addresses and expires codes after repeated failures", async () => {
+    await postJson("/api/signup", {
+        name: "Sam",
+        email: "reset-attempts@example.com",
+        password: "original-password"
+    });
+    const knownEmailResponse = await postJson("/api/password-reset/request", {
+        email: "reset-attempts@example.com"
+    });
+    const unknownEmailResponse = await postJson("/api/password-reset/request", {
+        email: "nobody@example.com"
+    });
+    assert.deepEqual(await unknownEmailResponse.json(), await knownEmailResponse.clone().json());
+    assert.deepEqual(passwordResetRecipients, ["reset-attempts@example.com"]);
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const invalid = await postJson("/api/password-reset/confirm", {
+            email: "reset-attempts@example.com",
+            code: passwordResetCode === "000000" ? "000001" : "000000",
+            password: "new-password-123"
+        });
+        assert.equal(invalid.status, 400);
+        assert.equal((await invalid.json()).error, "The verification code is invalid or expired.");
+    }
+
+    const locked = await postJson("/api/password-reset/confirm", {
+        email: "reset-attempts@example.com",
+        code: passwordResetCode,
+        password: "new-password-123"
+    });
+    assert.equal(locked.status, 400);
 });
 
 test("Google sign-in creates a verified account and starts a shared session", async () => {

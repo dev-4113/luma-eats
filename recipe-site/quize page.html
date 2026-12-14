@@ -277,6 +277,18 @@
             transform: scale(0.985);
         }
 
+        .text-button {
+            min-height: 34px;
+            margin-top: 5px;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: var(--green);
+            cursor: pointer;
+            font-size: 11px;
+            font-weight: 650;
+        }
+
         .auth-message,
         .app-message {
             min-height: 20px;
@@ -1489,7 +1501,7 @@
             <h1 class="auth-heading" id="auth-heading">A seat at your table.</h1>
             <p class="auth-subtitle">A little inspiration from kitchens across India. Sign in to open your recipe book.</p>
 
-            <div class="auth-tabs" role="tablist" aria-label="Account options">
+            <div class="auth-tabs" id="auth-tabs" role="tablist" aria-label="Account options">
                 <button class="auth-tab" id="login-tab" type="button" role="tab" aria-selected="true" aria-controls="login-panel">Sign in</button>
                 <button class="auth-tab" id="signup-tab" type="button" role="tab" aria-selected="false" aria-controls="signup-panel">Create account</button>
             </div>
@@ -1504,6 +1516,7 @@
                     <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="Your password" maxlength="128" required>
                 </div>
                 <button class="primary-button" type="submit">Sign in to your recipe book <span aria-hidden="true">→</span></button>
+                <button class="text-button" id="forgot-password-button" type="button">Forgot password?</button>
             </form>
 
             <form id="signup-panel" role="tabpanel" aria-labelledby="signup-tab" hidden>
@@ -1520,6 +1533,25 @@
                     <input id="signup-password" name="password" type="password" autocomplete="new-password" placeholder="At least 8 characters" minlength="8" maxlength="128" required>
                 </div>
                 <button class="primary-button" type="submit">Create my account <span aria-hidden="true">→</span></button>
+            </form>
+
+            <form id="password-reset-panel" hidden>
+                <div class="field">
+                    <label for="reset-email">Email address</label>
+                    <input id="reset-email" name="email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="254" required>
+                </div>
+                <div id="password-reset-code-fields" hidden>
+                    <div class="field">
+                        <label for="reset-code">6-digit email code</label>
+                        <input id="reset-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="Enter your code">
+                    </div>
+                    <div class="field">
+                        <label for="reset-password">New password</label>
+                        <input id="reset-password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="At least 8 characters">
+                    </div>
+                </div>
+                <button class="primary-button" id="password-reset-submit" type="submit">Send verification code <span aria-hidden="true">→</span></button>
+                <button class="text-button" id="password-reset-back" type="button">Back to sign in</button>
             </form>
 
             <div class="google-signin-section" id="google-signin-section" hidden>
@@ -1663,8 +1695,14 @@
         });
         const loginTab = document.getElementById("login-tab");
         const signupTab = document.getElementById("signup-tab");
+        const authTabs = document.getElementById("auth-tabs");
         const loginForm = document.getElementById("login-panel");
         const signupForm = document.getElementById("signup-panel");
+        const passwordResetForm = document.getElementById("password-reset-panel");
+        const passwordResetCodeFields = document.getElementById("password-reset-code-fields");
+        const passwordResetSubmit = document.getElementById("password-reset-submit");
+        const passwordResetBack = document.getElementById("password-reset-back");
+        const resetEmailInput = document.getElementById("reset-email");
         const recipeGrid = document.getElementById("recipe-grid");
         const regionNav = document.getElementById("region-nav");
         const regionFilters = document.getElementById("region-filters");
@@ -1684,6 +1722,9 @@
         let lastFocusedElement = null;
         let lastProfileFocusedElement = null;
         let profileAvatarDraft = null;
+        let passwordResetOpen = false;
+        let passwordResetCodeSent = false;
+        let googleSignInReady = false;
 
         class ApiError extends Error {
             constructor(message, status) {
@@ -1759,7 +1800,8 @@
                         client_id: clientId,
                         callback: completeGoogleSignIn
                     });
-                    googleAuthSection.hidden = false;
+                    googleSignInReady = true;
+                    googleAuthSection.hidden = passwordResetOpen;
                     window.google.accounts.id.renderButton(googleSignInButton, {
                         theme: "outline",
                         size: "large",
@@ -1798,13 +1840,44 @@
 
         function setAuthMode(mode) {
             const isSignup = mode === "signup";
+            passwordResetOpen = false;
+            passwordResetCodeSent = false;
+            authTabs.hidden = false;
             loginTab.setAttribute("aria-selected", String(!isSignup));
             signupTab.setAttribute("aria-selected", String(isSignup));
             loginForm.hidden = isSignup;
             signupForm.hidden = !isSignup;
+            passwordResetForm.hidden = true;
+            googleAuthSection.hidden = !googleSignInReady;
             authMessage.textContent = "";
             authMessage.dataset.kind = "";
             document.getElementById(isSignup ? "signup-name" : "login-email").focus();
+        }
+
+        function openPasswordReset() {
+            passwordResetOpen = true;
+            passwordResetCodeSent = false;
+            authTabs.hidden = true;
+            loginForm.hidden = true;
+            signupForm.hidden = true;
+            passwordResetForm.hidden = false;
+            passwordResetCodeFields.hidden = true;
+            resetEmailInput.readOnly = false;
+            resetEmailInput.value = document.getElementById("login-email").value.trim();
+            googleAuthSection.hidden = true;
+            setAuthMessage("");
+            resetEmailInput.focus();
+        }
+
+        function closePasswordReset(message = "") {
+            const email = resetEmailInput.value.trim();
+            setAuthMode("login");
+            document.getElementById("login-email").value = email;
+            passwordResetForm.reset();
+            passwordResetCodeFields.hidden = true;
+            resetEmailInput.readOnly = false;
+            passwordResetSubmit.dataset.originalLabel = "Send verification code →";
+            setAuthMessage(message, message ? "success" : "error");
         }
 
         function setBusy(form, busy, label) {
@@ -2172,6 +2245,71 @@
 
         [loginForm, signupForm].forEach(prepareSubmitButton);
         prepareSubmitButton(profileForm);
+        prepareSubmitButton(passwordResetForm);
+
+        document.getElementById("forgot-password-button").addEventListener("click", openPasswordReset);
+        passwordResetBack.addEventListener("click", () => closePasswordReset());
+
+        passwordResetForm.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const formData = new FormData(passwordResetForm);
+            const email = String(formData.get("email") || "").trim();
+            if (!passwordResetCodeSent) {
+                passwordResetBack.disabled = true;
+                setBusy(passwordResetForm, true, "Sending code…");
+                setAuthMessage("");
+                try {
+                    const result = await api("/api/password-reset/request", {
+                        method: "POST",
+                        body: JSON.stringify({ email })
+                    });
+                    passwordResetCodeSent = true;
+                    passwordResetCodeFields.hidden = false;
+                    resetEmailInput.readOnly = true;
+                    passwordResetForm.elements.code.required = true;
+                    passwordResetForm.elements.password.required = true;
+                    passwordResetSubmit.dataset.originalLabel = "Update password →";
+                    setAuthMessage(`${result.message} The code expires in 10 minutes.`, "success");
+                    document.getElementById("reset-code").focus();
+                } catch (error) {
+                    setAuthMessage(error.status === undefined
+                        ? "Could not reach the recipe server. Please try again."
+                        : error.message);
+                } finally {
+                    setBusy(passwordResetForm, false);
+                    passwordResetBack.disabled = false;
+                }
+                return;
+            }
+
+            const code = String(formData.get("code") || "").trim();
+            const password = String(formData.get("password") || "");
+            if (!/^\d{6}$/.test(code)) {
+                setAuthMessage("Enter the 6-digit verification code from your email.");
+                return;
+            }
+            if (password.length < 8 || password.length > 128) {
+                setAuthMessage("Choose a password with 8 to 128 characters.");
+                return;
+            }
+            passwordResetBack.disabled = true;
+            setBusy(passwordResetForm, true, "Updating password…");
+            setAuthMessage("");
+            try {
+                const result = await api("/api/password-reset/confirm", {
+                    method: "POST",
+                    body: JSON.stringify({ email, code, password })
+                });
+                closePasswordReset(result.message);
+            } catch (error) {
+                setAuthMessage(error.status === undefined
+                    ? "Could not reach the recipe server. Please try again."
+                    : error.message);
+            } finally {
+                setBusy(passwordResetForm, false);
+                passwordResetBack.disabled = false;
+            }
+        });
 
         loginForm.addEventListener("submit", async (event) => {
             event.preventDefault();

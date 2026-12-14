@@ -4,7 +4,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { promisify } = require("node:util");
 const { OAuth2Client } = require("google-auth-library");
-const { createWelcomeEmailSender } = require("./welcome-email");
+const { createPasswordResetEmailSender, createWelcomeEmailSender } = require("./welcome-email");
 
 const scrypt = promisify(crypto.scrypt);
 const SESSION_COOKIE = "recipe_session";
@@ -14,6 +14,10 @@ const MAX_PROFILE_BODY_BYTES = 800 * 1024;
 const MAX_AVATAR_DATA_URL_LENGTH = 700 * 1024;
 const MAX_AVATAR_BYTES = 500 * 1024;
 const PASSWORD_HASH_BYTES = 64;
+const PASSWORD_RESET_CODE_BYTES = 32;
+const PASSWORD_RESET_CODE_LIFETIME_MS = 10 * 60 * 1000;
+const PASSWORD_RESET_RESEND_DELAY_MS = 60 * 1000;
+const PASSWORD_RESET_MAX_ATTEMPTS = 5;
 const DEFAULT_DELIVERY_ADDRESS = "Banjara Hills, Hyderabad, Telangana";
 const googleOAuthClient = new OAuth2Client();
 
@@ -84,11 +88,15 @@ function readStore(dataFile) {
         if (store.sessions !== undefined && !Array.isArray(store.sessions)) {
             throw new Error("The account session data has an invalid format.");
         }
+        if (store.passwordResets !== undefined && !Array.isArray(store.passwordResets)) {
+            throw new Error("The password reset data has an invalid format.");
+        }
         store.sessions = store.sessions || [];
+        store.passwordResets = store.passwordResets || [];
         return store;
     } catch (error) {
         if (error.code === "ENOENT") {
-            return { users: [], sessions: [] };
+            return { users: [], sessions: [], passwordResets: [] };
         }
         throw error;
     }
@@ -171,6 +179,47 @@ class FileAccountStore {
         writeStore(this.dataFile, this.store);
         return user;
     }
+
+    async findPasswordReset(userId) {
+        return this.store.passwordResets.find((entry) => entry.userId === userId) || null;
+    }
+
+    async savePasswordReset(reset) {
+        this.store.passwordResets = this.store.passwordResets.filter((entry) => entry.userId !== reset.userId);
+        this.store.passwordResets.push(reset);
+        writeStore(this.dataFile, this.store);
+    }
+
+    async incrementPasswordResetAttempts(userId) {
+        const reset = await this.findPasswordReset(userId);
+        if (!reset) {
+            return null;
+        }
+        reset.attempts += 1;
+        writeStore(this.dataFile, this.store);
+        return reset.attempts;
+    }
+
+    async deletePasswordReset(userId) {
+        const resetCount = this.store.passwordResets.length;
+        this.store.passwordResets = this.store.passwordResets.filter((entry) => entry.userId !== userId);
+        if (this.store.passwordResets.length !== resetCount) {
+            writeStore(this.dataFile, this.store);
+        }
+    }
+
+    async replacePassword(userId, passwordSalt, passwordHash) {
+        const user = this.store.users.find((candidate) => candidate.id === userId);
+        if (!user) {
+            return false;
+        }
+        user.passwordSalt = passwordSalt;
+        user.passwordHash = passwordHash;
+        this.store.sessions = this.store.sessions.filter((entry) => entry.userId !== userId);
+        this.store.passwordResets = this.store.passwordResets.filter((entry) => entry.userId !== userId);
+        writeStore(this.dataFile, this.store);
+        return true;
+    }
 }
 
 class NeonAccountStore {
@@ -199,6 +248,16 @@ class NeonAccountStore {
                         token_hash text PRIMARY KEY,
                         user_id text NOT NULL REFERENCES luma_users(id) ON DELETE CASCADE,
                         expires_at timestamptz NOT NULL
+                    )
+                `;
+                await this.sql`
+                    CREATE TABLE IF NOT EXISTS luma_password_resets (
+                        user_id text PRIMARY KEY REFERENCES luma_users(id) ON DELETE CASCADE,
+                        code_salt text NOT NULL,
+                        code_hash text NOT NULL,
+                        expires_at timestamptz NOT NULL,
+                        created_at timestamptz NOT NULL,
+                        attempts integer NOT NULL DEFAULT 0
                     )
                 `;
             })().catch((error) => {
@@ -300,6 +359,78 @@ class NeonAccountStore {
             RETURNING id, name, email, password_salt, password_hash, favorites, address, avatar_data_url
         `;
         return this.userFromRow(rows[0]);
+    }
+
+    async findPasswordReset(userId) {
+        await this.initialize();
+        const rows = await this.sql`
+            SELECT user_id, code_salt, code_hash, expires_at, created_at, attempts
+            FROM luma_password_resets WHERE user_id = ${userId} LIMIT 1
+        `;
+        const row = rows[0];
+        return row ? {
+            userId: row.user_id,
+            codeSalt: row.code_salt,
+            codeHash: row.code_hash,
+            expiresAt: new Date(row.expires_at).getTime(),
+            createdAt: new Date(row.created_at).getTime(),
+            attempts: row.attempts
+        } : null;
+    }
+
+    async savePasswordReset(reset) {
+        await this.initialize();
+        await this.sql`
+            INSERT INTO luma_password_resets (user_id, code_salt, code_hash, expires_at, created_at, attempts)
+            VALUES (
+                ${reset.userId}, ${reset.codeSalt}, ${reset.codeHash},
+                ${new Date(reset.expiresAt)}, ${new Date(reset.createdAt)}, ${reset.attempts}
+            )
+            ON CONFLICT (user_id) DO UPDATE SET
+                code_salt = EXCLUDED.code_salt,
+                code_hash = EXCLUDED.code_hash,
+                expires_at = EXCLUDED.expires_at,
+                created_at = EXCLUDED.created_at,
+                attempts = EXCLUDED.attempts
+        `;
+    }
+
+    async incrementPasswordResetAttempts(userId) {
+        await this.initialize();
+        const rows = await this.sql`
+            UPDATE luma_password_resets SET attempts = attempts + 1
+            WHERE user_id = ${userId}
+            RETURNING attempts
+        `;
+        return rows[0]?.attempts ?? null;
+    }
+
+    async deletePasswordReset(userId) {
+        await this.initialize();
+        await this.sql`DELETE FROM luma_password_resets WHERE user_id = ${userId}`;
+    }
+
+    async replacePassword(userId, passwordSalt, passwordHash) {
+        await this.initialize();
+        const rows = await this.sql`
+            WITH updated_user AS (
+                UPDATE luma_users SET password_salt = ${passwordSalt}, password_hash = ${passwordHash}
+                WHERE id = ${userId}
+                RETURNING id
+            ),
+            revoked_sessions AS (
+                DELETE FROM luma_sessions USING updated_user
+                WHERE luma_sessions.user_id = updated_user.id
+                RETURNING luma_sessions.token_hash
+            ),
+            removed_reset AS (
+                DELETE FROM luma_password_resets USING updated_user
+                WHERE luma_password_resets.user_id = updated_user.id
+                RETURNING luma_password_resets.user_id
+            )
+            SELECT id FROM updated_user
+        `;
+        return rows.length > 0;
     }
 }
 
@@ -466,6 +597,7 @@ function createServer({
     serveExpoWeb = process.env.SERVE_EXPO_WEB === "true",
     webRoot = path.resolve(__dirname, "..", "dist"),
     welcomeEmailSender = createWelcomeEmailSender(),
+    passwordResetEmailSender = createPasswordResetEmailSender(),
     googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || "",
     googleIdTokenVerifier = verifyGoogleIdToken
 } = {}) {
@@ -732,6 +864,101 @@ function createServer({
                 }
                 await setSession(user, response);
                 sendJson(response, 200, { user: safeUser(user) });
+                return;
+            }
+
+            if (url.pathname === "/api/password-reset/request" && method === "POST") {
+                requireSameOrigin(request, allowedOrigins);
+                checkAuthRateLimit(request);
+                if (
+                    typeof passwordResetEmailSender.isConfigured === "function" &&
+                    !passwordResetEmailSender.isConfigured()
+                ) {
+                    throw new HttpError(503, "Password reset email is not configured. Please contact support.");
+                }
+                const body = await readJson(request);
+                const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+                if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                    throw new HttpError(400, "Please enter a valid email address.");
+                }
+
+                const genericMessage = "If an account exists for that email, a reset code will be sent. Check your inbox and spam folder; if it does not arrive, wait a minute before trying again.";
+                const user = await accountStore.findUserByEmail(email);
+                if (user) {
+                    const existingReset = await accountStore.findPasswordReset(user.id);
+                    const now = Date.now();
+                    if (!existingReset || now - existingReset.createdAt >= PASSWORD_RESET_RESEND_DELAY_MS) {
+                        const code = String(crypto.randomInt(100000, 1000000));
+                        const codeSalt = crypto.randomBytes(16);
+                        const codeHash = await scrypt(code, codeSalt, PASSWORD_RESET_CODE_BYTES);
+                        await accountStore.savePasswordReset({
+                            userId: user.id,
+                            codeSalt: codeSalt.toString("hex"),
+                            codeHash: codeHash.toString("hex"),
+                            expiresAt: now + PASSWORD_RESET_CODE_LIFETIME_MS,
+                            createdAt: now,
+                            attempts: 0
+                        });
+                        const emailResult = await passwordResetEmailSender(user, code);
+                        if (emailResult.status !== "sent") {
+                            await accountStore.deletePasswordReset(user.id);
+                            console.error("Password reset email was not delivered:", emailResult.status);
+                        }
+                    }
+                }
+                sendJson(response, 200, { message: genericMessage });
+                return;
+            }
+
+            if (url.pathname === "/api/password-reset/confirm" && method === "POST") {
+                requireSameOrigin(request, allowedOrigins);
+                checkAuthRateLimit(request);
+                const body = await readJson(request);
+                const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+                const code = typeof body.code === "string" ? body.code.trim() : "";
+                const password = typeof body.password === "string" ? body.password : "";
+                if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                    throw new HttpError(400, "Please enter a valid email address.");
+                }
+                if (password.length < 8 || password.length > 128) {
+                    throw new HttpError(400, "Your password must be between 8 and 128 characters.");
+                }
+
+                const user = await accountStore.findUserByEmail(email);
+                const reset = user && await accountStore.findPasswordReset(user.id);
+                const invalidCodeError = () => new HttpError(400, "The verification code is invalid or expired.");
+                if (!reset || !/^\d{6}$/.test(code) || reset.expiresAt <= Date.now()) {
+                    if (reset && reset.expiresAt <= Date.now()) {
+                        await accountStore.deletePasswordReset(user.id);
+                    }
+                    throw invalidCodeError();
+                }
+
+                const attempts = await accountStore.incrementPasswordResetAttempts(user.id);
+                if (attempts === null || attempts > PASSWORD_RESET_MAX_ATTEMPTS) {
+                    await accountStore.deletePasswordReset(user.id);
+                    throw invalidCodeError();
+                }
+                const codeHash = await scrypt(code, Buffer.from(reset.codeSalt, "hex"), PASSWORD_RESET_CODE_BYTES);
+                const expectedHash = Buffer.from(reset.codeHash, "hex");
+                if (!crypto.timingSafeEqual(codeHash, expectedHash)) {
+                    if (attempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
+                        await accountStore.deletePasswordReset(user.id);
+                    }
+                    throw invalidCodeError();
+                }
+
+                const passwordSalt = crypto.randomBytes(16);
+                const passwordHash = await scrypt(password, passwordSalt, PASSWORD_HASH_BYTES);
+                const updated = await accountStore.replacePassword(
+                    user.id,
+                    passwordSalt.toString("hex"),
+                    passwordHash.toString("hex")
+                );
+                if (!updated) {
+                    throw invalidCodeError();
+                }
+                sendJson(response, 200, { message: "Your password has been reset. Please sign in with your new password." });
                 return;
             }
 

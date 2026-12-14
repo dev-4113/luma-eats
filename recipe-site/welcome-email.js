@@ -100,4 +100,80 @@ function createWelcomeEmailSender({
     };
 }
 
-module.exports = { createWelcomeEmailSender };
+function createPasswordResetEmailSender({
+    env = process.env,
+    createTransport = nodemailer.createTransport,
+    logger = console,
+    logoPath = LOGO_PATH
+} = {}) {
+    const host = env.SMTP_HOST;
+    const port = Number(env.SMTP_PORT);
+    const from = env.EMAIL_FROM;
+    const username = env.SMTP_USER;
+    const password = env.SMTP_PASSWORD;
+    const isConfigured = Boolean(
+        host &&
+        Number.isInteger(port) &&
+        port >= 1 &&
+        port <= 65535 &&
+        from &&
+        !/[\r\n]/.test(from) &&
+        Boolean(username) === Boolean(password)
+    );
+
+    async function sendPasswordResetEmail(user, code) {
+        if (!isConfigured) {
+            return { status: "not-configured" };
+        }
+
+        try {
+            const transporter = createTransport({
+                host,
+                port,
+                secure: env.SMTP_SECURE === "true" || (env.SMTP_SECURE !== "false" && port === 465),
+                connectionTimeout: 5000,
+                greetingTimeout: 5000,
+                socketTimeout: 10000,
+                ...(username ? { auth: { user: username, pass: password } } : {})
+            });
+            await transporter.sendMail({
+                from,
+                to: user.email,
+                subject: "Your Luma Eats password reset code",
+                text: `Your Luma Eats password reset code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
+                html: `<!doctype html>
+<html lang="en">
+  <body style="margin:0;background:#f8f6f2;color:#292b27;font-family:Arial,sans-serif">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8f6f2;padding:32px 12px">
+      <tr><td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#fff;border-radius:20px;padding:32px">
+          <tr><td align="center">
+            <img src="cid:luma-eats-logo" width="72" height="72" alt="Luma Eats logo" style="display:block;border-radius:16px">
+            <h1 style="margin:22px 0 12px;color:#a94f37;font-size:26px">Reset your password</h1>
+            <p style="font-size:16px;line-height:1.6">Enter this verification code in Luma Eats to choose a new password:</p>
+            <p style="margin:24px 0;padding:16px;border-radius:12px;background:#f8f6f2;color:#292b27;font-size:30px;font-weight:bold;letter-spacing:8px">${code}</p>
+            <p style="font-size:14px;line-height:1.6;color:#6b6d66">This code expires in 10 minutes. If you did not request a password reset, you can ignore this email.</p>
+          </td></tr>
+        </table>
+      </td></tr>
+    </table>
+  </body>
+</html>`,
+                attachments: [{
+                    filename: "luma-eats-logo.png",
+                    path: logoPath,
+                    cid: "luma-eats-logo"
+                }]
+            });
+            return { status: "sent" };
+        } catch (error) {
+            logger.error("Password reset email delivery failed.", error.code || "unknown");
+            return { status: "failed" };
+        }
+    }
+
+    sendPasswordResetEmail.isConfigured = () => isConfigured;
+    return sendPasswordResetEmail;
+}
+
+module.exports = { createPasswordResetEmailSender, createWelcomeEmailSender };

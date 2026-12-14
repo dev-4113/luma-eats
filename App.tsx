@@ -155,6 +155,7 @@ type ApiPayload = {
   welcomeEmail?: {
     status: 'sent' | 'not-configured' | 'failed';
   };
+  message?: string;
   error?: string;
 };
 
@@ -271,13 +272,17 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authBusy, setAuthBusy] = useState(false);
   const [authMode, setAuthMode] = useState<AuthMode>('login');
+  const [passwordResetStep, setPasswordResetStep] = useState<'request' | 'verify' | null>(null);
   const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
   const [signupNotice, setSignupNotice] = useState('');
   const [profileError, setProfileError] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [passwordResetCode, setPasswordResetCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
   const [address, setAddress] = useState('Banjara Hills, Hyderabad, Telangana');
@@ -553,6 +558,7 @@ export default function App() {
     authRequestInProgress.current = true;
     setAuthBusy(true);
     setAuthError('');
+    setAuthNotice('');
     try {
       const result = await recipeApi(`/api/${authMode === 'signup' ? 'signup' : 'login'}`, {
         method: 'POST',
@@ -581,6 +587,74 @@ export default function App() {
       } else {
         setSignupNotice('');
       }
+    } catch (error) {
+      setAuthError(accountErrorMessage(error));
+    } finally {
+      authRequestInProgress.current = false;
+      setAuthBusy(false);
+    }
+  };
+
+  const requestPasswordReset = async () => {
+    const normalizedEmail = email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setAuthError('Enter a valid email address to continue.');
+      return;
+    }
+    if (authRequestInProgress.current) {
+      return;
+    }
+    authRequestInProgress.current = true;
+    setAuthBusy(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      const result = await recipeApi('/api/password-reset/request', {
+        method: 'POST',
+        body: JSON.stringify({ email: normalizedEmail }),
+      });
+      setEmail(normalizedEmail);
+      setPasswordResetStep('verify');
+      setAuthNotice(result.message || 'If an account exists for that email, a reset code will be sent. Check your inbox and spam folder.');
+    } catch (error) {
+      setAuthError(accountErrorMessage(error));
+    } finally {
+      authRequestInProgress.current = false;
+      setAuthBusy(false);
+    }
+  };
+
+  const confirmPasswordReset = async () => {
+    if (!/^\d{6}$/.test(passwordResetCode.trim())) {
+      setAuthError('Enter the 6-digit verification code from your email.');
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      setAuthError('Choose a password with 8 to 128 characters.');
+      return;
+    }
+    if (authRequestInProgress.current) {
+      return;
+    }
+    authRequestInProgress.current = true;
+    setAuthBusy(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      const result = await recipeApi('/api/password-reset/confirm', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: email.trim(),
+          code: passwordResetCode.trim(),
+          password: newPassword,
+        }),
+      });
+      setPasswordResetStep(null);
+      setPasswordResetCode('');
+      setNewPassword('');
+      setPassword('');
+      setAuthMode('login');
+      setAuthNotice(result.message || 'Your password has been reset. Please sign in with your new password.');
     } catch (error) {
       setAuthError(accountErrorMessage(error));
     } finally {
@@ -651,7 +725,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (Platform.OS !== 'web' || !googleClientId || authLoading || signedIn) {
+    if (Platform.OS !== 'web' || !googleClientId || authLoading || signedIn || passwordResetStep !== null) {
       return;
     }
     const googleIdentity = window.google?.accounts?.id;
@@ -675,7 +749,7 @@ export default function App() {
       shape: 'rectangular',
       width: Math.max(120, Math.floor(button.clientWidth)),
     });
-  }, [authLoading, googleClientId, signedIn, signInWithGoogle]);
+  }, [authLoading, googleClientId, passwordResetStep, signedIn, signInWithGoogle]);
 
   const signOut = async () => {
     try {
@@ -775,29 +849,38 @@ export default function App() {
                 <Text style={styles.authBrand}>luma</Text>
                 <Text style={styles.authEyebrow}>A LITTLE MORE DELICIOUS</Text>
                 <Text style={styles.authTitle}>
-                  {authMode === 'signup' ? 'Make yourself at home.' : 'Good food starts here.'}
+                  {passwordResetStep !== null
+                    ? 'Reset your password.'
+                    : authMode === 'signup'
+                      ? 'Make yourself at home.'
+                      : 'Good food starts here.'}
                 </Text>
                 <Text style={styles.authSubtitle}>
-                  Sign in or create an account to explore Hyderabad’s local demo menu.
+                  {passwordResetStep !== null
+                    ? 'We’ll verify your email before you choose a new password.'
+                    : 'Sign in or create an account to explore Hyderabad’s local demo menu.'}
                 </Text>
-                <View style={styles.authModeRow}>
-                  {(['login', 'signup'] as const).map((mode) => (
-                    <Pressable
-                      key={mode}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: authMode === mode }}
-                      onPress={() => {
-                        setAuthMode(mode);
-                        setAuthError('');
-                      }}
-                      style={[styles.authModeButton, authMode === mode && styles.authModeButtonSelected]}
-                    >
-                      <Text style={[styles.authModeText, authMode === mode && styles.authModeTextSelected]}>
-                        {mode === 'login' ? 'Sign in' : 'Create account'}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
+                {passwordResetStep === null && (
+                  <View style={styles.authModeRow}>
+                    {(['login', 'signup'] as const).map((mode) => (
+                      <Pressable
+                        key={mode}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: authMode === mode }}
+                        onPress={() => {
+                          setAuthMode(mode);
+                          setAuthError('');
+                          setAuthNotice('');
+                        }}
+                        style={[styles.authModeButton, authMode === mode && styles.authModeButtonSelected]}
+                      >
+                        <Text style={[styles.authModeText, authMode === mode && styles.authModeTextSelected]}>
+                          {mode === 'login' ? 'Sign in' : 'Create account'}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
                 {authLoading ? (
                   <View style={styles.authLoading}>
                     <ActivityIndicator color={colors.coral} />
@@ -805,7 +888,7 @@ export default function App() {
                   </View>
                 ) : (
                   <>
-                    {authMode === 'signup' && (
+                    {passwordResetStep === null && authMode === 'signup' && (
                       <>
                         <Text style={styles.inputLabel}>YOUR NAME</Text>
                         <TextInput
@@ -833,23 +916,62 @@ export default function App() {
                       style={styles.authInput}
                       returnKeyType="next"
                     />
-                    <Text style={[styles.inputLabel, styles.passwordLabel]}>PASSWORD</Text>
-                    <TextInput
-                      accessibilityLabel="Password"
-                      value={password}
-                      onChangeText={setPassword}
-                      placeholder={authMode === 'signup' ? 'At least 8 characters' : 'Your password'}
-                      placeholderTextColor="#AAA39C"
-                      secureTextEntry
-                      autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
-                      style={styles.authInput}
-                      onSubmitEditing={submitAuth}
-                    />
+                    {passwordResetStep === null ? (
+                      <>
+                        <Text style={[styles.inputLabel, styles.passwordLabel]}>PASSWORD</Text>
+                        <TextInput
+                          accessibilityLabel="Password"
+                          value={password}
+                          onChangeText={setPassword}
+                          placeholder={authMode === 'signup' ? 'At least 8 characters' : 'Your password'}
+                          placeholderTextColor="#AAA39C"
+                          secureTextEntry
+                          autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                          style={styles.authInput}
+                          onSubmitEditing={submitAuth}
+                        />
+                      </>
+                    ) : passwordResetStep === 'verify' ? (
+                      <>
+                        <Text style={[styles.inputLabel, styles.passwordLabel]}>EMAIL VERIFICATION CODE</Text>
+                        <TextInput
+                          accessibilityLabel="Email verification code"
+                          value={passwordResetCode}
+                          onChangeText={setPasswordResetCode}
+                          placeholder="6-digit code"
+                          placeholderTextColor="#AAA39C"
+                          keyboardType="number-pad"
+                          autoComplete="one-time-code"
+                          maxLength={6}
+                          style={styles.authInput}
+                        />
+                        <Text style={[styles.inputLabel, styles.passwordLabel]}>NEW PASSWORD</Text>
+                        <TextInput
+                          accessibilityLabel="New password"
+                          value={newPassword}
+                          onChangeText={setNewPassword}
+                          placeholder="At least 8 characters"
+                          placeholderTextColor="#AAA39C"
+                          secureTextEntry
+                          autoComplete="new-password"
+                          maxLength={128}
+                          style={styles.authInput}
+                          onSubmitEditing={confirmPasswordReset}
+                        />
+                      </>
+                    ) : null}
                     {!!authError && <Text style={styles.authError}>{authError}</Text>}
+                    {!!authNotice && <Text style={styles.authNotice}>{authNotice}</Text>}
                     <Pressable
                       accessibilityRole="button"
                       disabled={authBusy}
-                      onPress={submitAuth}
+                      onPress={
+                        passwordResetStep === 'request'
+                          ? requestPasswordReset
+                          : passwordResetStep === 'verify'
+                            ? confirmPasswordReset
+                            : submitAuth
+                      }
                       style={[styles.authSubmit, authBusy && styles.authSubmitDisabled]}
                     >
                       {authBusy ? (
@@ -857,13 +979,51 @@ export default function App() {
                       ) : (
                         <>
                           <Text style={styles.authSubmitText}>
-                            {authMode === 'signup' ? 'Create your account' : 'Continue with email'}
+                            {passwordResetStep === 'request'
+                              ? 'Send verification code'
+                              : passwordResetStep === 'verify'
+                                ? 'Update password'
+                                : authMode === 'signup'
+                                  ? 'Create your account'
+                                  : 'Continue with email'}
                           </Text>
                           <Feather name="arrow-right" size={16} color="#fff" />
                         </>
                       )}
                     </Pressable>
-                    {Platform.OS === 'web' && googleClientId && (
+                    {passwordResetStep === null && authMode === 'login' && (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={authBusy}
+                        onPress={() => {
+                          setPasswordResetStep('request');
+                          setPasswordResetCode('');
+                          setNewPassword('');
+                          setAuthError('');
+                          setAuthNotice('');
+                        }}
+                        style={styles.forgotPasswordButton}
+                      >
+                        <Text style={styles.forgotPasswordText}>Forgot password?</Text>
+                      </Pressable>
+                    )}
+                    {passwordResetStep !== null && (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={authBusy}
+                        onPress={() => {
+                          setPasswordResetStep(null);
+                          setPasswordResetCode('');
+                          setNewPassword('');
+                          setAuthError('');
+                          setAuthNotice('');
+                        }}
+                        style={styles.forgotPasswordButton}
+                      >
+                        <Text style={styles.forgotPasswordText}>Back to sign in</Text>
+                      </Pressable>
+                    )}
+                    {passwordResetStep === null && Platform.OS === 'web' && googleClientId && (
                       <>
                         <View style={styles.googleDivider}>
                           <View style={styles.googleDividerLine} />
@@ -2950,6 +3110,12 @@ const styles = StyleSheet.create({
     fontSize: 10,
     lineHeight: 15,
   },
+  authNotice: {
+    marginTop: 10,
+    color: '#35704D',
+    fontSize: 10,
+    lineHeight: 15,
+  },
   authSubmit: {
     minHeight: 49,
     marginTop: 18,
@@ -2966,6 +3132,17 @@ const styles = StyleSheet.create({
   authSubmitText: {
     color: '#fff',
     fontSize: 11,
+    fontWeight: '700',
+  },
+  forgotPasswordButton: {
+    minHeight: 36,
+    alignSelf: 'flex-start',
+    justifyContent: 'center',
+    paddingHorizontal: 2,
+  },
+  forgotPasswordText: {
+    color: colors.coral,
+    fontSize: 10,
     fontWeight: '700',
   },
   googleDivider: {
