@@ -186,6 +186,33 @@
             font-weight: 650;
         }
 
+        .google-signin-section {
+            margin-top: 15px;
+        }
+
+        .auth-divider {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 12px;
+            color: #858b82;
+            font-size: 10px;
+        }
+
+        .auth-divider::before,
+        .auth-divider::after {
+            height: 1px;
+            flex: 1;
+            background: rgba(75, 89, 73, 0.14);
+            content: "";
+        }
+
+        #google-signin-button {
+            display: flex;
+            min-height: 40px;
+            justify-content: center;
+        }
+
         .field {
             margin: 0 0 15px;
         }
@@ -1495,8 +1522,12 @@
                 <button class="primary-button" type="submit">Create my account <span aria-hidden="true">→</span></button>
             </form>
 
+            <div class="google-signin-section" id="google-signin-section" hidden>
+                <div class="auth-divider"><span>or continue with</span></div>
+                <div id="google-signin-button"></div>
+            </div>
             <p class="auth-message" id="auth-message" role="status" aria-live="polite"></p>
-            <p class="privacy-note"><span aria-hidden="true">✳</span> Your password is stored as a secure hash on this server.</p>
+            <p class="privacy-note"><span aria-hidden="true">✳</span> Passwords are securely hashed; Google sign-in is verified by our server.</p>
             <a class="auth-delivery-link" data-delivery-link href="/">Looking for a meal? Explore Luma Eats <span aria-hidden="true">→</span></a>
         </section>
     </main>
@@ -1622,6 +1653,8 @@
         const authScreen = document.getElementById("auth-screen");
         const appShell = document.getElementById("app-shell");
         const authMessage = document.getElementById("auth-message");
+        const googleAuthSection = document.getElementById("google-signin-section");
+        const googleSignInButton = document.getElementById("google-signin-button");
         const appMessage = document.getElementById("app-message");
         const isLocalRecipeServer = ["localhost", "127.0.0.1"].includes(location.hostname) && location.port === "3001";
         const deliveryUrl = isLocalRecipeServer ? `${location.protocol}//${location.hostname}:8081` : "/";
@@ -1679,6 +1712,71 @@
         function setAuthMessage(text, kind = "error") {
             authMessage.textContent = text;
             authMessage.dataset.kind = kind;
+        }
+
+        let googleSignInBusy = false;
+
+        async function completeGoogleSignIn(response) {
+            if (googleSignInBusy || typeof response.credential !== "string" || !response.credential) {
+                return;
+            }
+            googleSignInBusy = true;
+            googleAuthSection.setAttribute("aria-busy", "true");
+            setAuthMessage("Signing in with Google…", "success");
+            try {
+                const result = await api("/api/auth/google", {
+                    method: "POST",
+                    body: JSON.stringify({ credential: response.credential })
+                });
+                await loadApp(result.user);
+                setAppMessage("Signed in with Google.", "success");
+            } catch (error) {
+                setAuthMessage(error.status === undefined
+                    ? "Could not reach the recipe server. Start it with npm start, then try again."
+                    : error.message);
+            } finally {
+                googleSignInBusy = false;
+                googleAuthSection.setAttribute("aria-busy", "false");
+            }
+        }
+
+        async function setupGoogleSignIn() {
+            try {
+                const { clientId } = await api("/api/auth/google/config");
+                if (!clientId) {
+                    return;
+                }
+                const script = document.createElement("script");
+                script.src = "https://accounts.google.com/gsi/client";
+                script.async = true;
+                script.defer = true;
+                script.onload = () => {
+                    if (!window.google?.accounts?.id) {
+                        setAuthMessage("Google sign-in did not finish loading. Please refresh and try again.");
+                        return;
+                    }
+                    window.google.accounts.id.initialize({
+                        client_id: clientId,
+                        callback: completeGoogleSignIn
+                    });
+                    googleAuthSection.hidden = false;
+                    window.google.accounts.id.renderButton(googleSignInButton, {
+                        theme: "outline",
+                        size: "large",
+                        text: "continue_with",
+                        shape: "rectangular",
+                        width: Math.max(120, Math.floor(googleSignInButton.clientWidth))
+                    });
+                };
+                script.onerror = () => {
+                    setAuthMessage("Could not load Google sign-in. Check your connection and try again.");
+                };
+                document.head.append(script);
+            } catch (error) {
+                if (error.status !== undefined) {
+                    setAuthMessage(error.message);
+                }
+            }
         }
 
         function setAppMessage(text, kind = "error") {
@@ -2211,6 +2309,7 @@
             }
         }
 
+        setupGoogleSignIn();
         restoreSession();
     </script>
 </body>

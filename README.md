@@ -57,6 +57,15 @@ Local account records are stored in `recipe-site/data/accounts.json` and are
 excluded from version control. The recipe website and app use the same account.
 On Render, account records and login sessions are stored on the persistent disk.
 
+## Google sign-in
+
+The Luma Eats and The Gathered Table websites use Google Identity Services;
+native sign-in remains email and password. Create a Google OAuth client ID for
+a web application and add the deployed website origin to its authorized
+JavaScript origins. Set `GOOGLE_CLIENT_ID` in the recipe server environment.
+For local development, also authorize `http://localhost:3001` and the Expo web
+origin in use, such as `http://localhost:8081`. No redirect URI is required.
+
 ## Vercel deployment
 
 Vercel serves the Expo web export and routes `/recipes` and `/api/*` to the
@@ -82,6 +91,9 @@ configuration error until `DATABASE_URL` is set.
    variables. Set `PUBLIC_SITE_URL` to the deployed website URL if it differs
    from the production default. Until SMTP is configured, account creation
    still succeeds and the recipe site reports that email delivery is pending.
+6. To enable Google sign-in, add `GOOGLE_CLIENT_ID` as a Vercel Production
+   environment variable and add the deployed origin to the Google OAuth
+   client's authorized JavaScript origins, then redeploy.
 
 Do not commit the Neon connection string or add it to source files. Local
 development continues to use `recipe-site/data/accounts.json` when

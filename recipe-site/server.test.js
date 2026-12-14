@@ -12,14 +12,29 @@ let server;
 let baseUrl;
 let welcomeEmailStatus;
 let welcomeEmailRecipients;
+let googleIdentity;
 
 beforeEach(async () => {
     directory = fs.mkdtempSync(path.join(os.tmpdir(), "gathered-table-"));
     dataFile = path.join(directory, "accounts.json");
     welcomeEmailStatus = "sent";
     welcomeEmailRecipients = [];
+    googleIdentity = {
+        sub: "google-account-1",
+        email: "google@example.com",
+        email_verified: true,
+        name: "Google Account"
+    };
     server = createServer({
         dataFile,
+        googleClientId: "test-google-client-id",
+        googleIdTokenVerifier: async (credential, audience) => {
+            assert.equal(audience, "test-google-client-id");
+            if (credential !== "signed-google-credential") {
+                throw new Error("Invalid Google credential.");
+            }
+            return googleIdentity;
+        },
         welcomeEmailSender: async (user) => {
             welcomeEmailRecipients.push(user.email);
             return { status: welcomeEmailStatus };
@@ -168,6 +183,76 @@ test("login rejects incorrect passwords and successful login restores the saved 
     assert.equal((await login.json()).user.email, "sam@example.com");
     const session = await fetch(`${baseUrl}/api/me`, { headers: { Cookie: sessionFrom(login) } });
     assert.equal((await session.json()).user.name, "Sam");
+});
+
+test("Google sign-in creates a verified account and starts a shared session", async () => {
+    const config = await fetch(`${baseUrl}/api/auth/google/config`);
+    assert.deepEqual(await config.json(), { clientId: "test-google-client-id" });
+
+    const response = await postJson("/api/auth/google", { credential: "signed-google-credential" });
+    const payload = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(payload.welcomeEmail, { status: "sent" });
+    assert.deepEqual(welcomeEmailRecipients, ["google@example.com"]);
+    assert.equal(payload.user.name, "Google Account");
+    assert.equal(payload.user.email, "google@example.com");
+
+    const currentUser = await fetch(`${baseUrl}/api/me`, {
+        headers: { Cookie: sessionFrom(response) }
+    });
+    assert.equal((await currentUser.json()).user.id, payload.user.id);
+
+    const stored = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+    assert.equal(stored.users.length, 1);
+    assert.ok(stored.users[0].passwordHash);
+});
+
+test("Google sign-in reuses matching accounts and rejects invalid identities", async () => {
+    const signup = await postJson("/api/signup", {
+        name: "Existing Account",
+        email: "google@example.com",
+        password: "valid-password-1"
+    });
+    const existingUser = (await signup.json()).user;
+    googleIdentity.email = "GOOGLE@example.com";
+    googleIdentity.name = "Different Google Name";
+
+    const googleLogin = await postJson("/api/auth/google", { credential: "signed-google-credential" });
+    const loginPayload = await googleLogin.json();
+    assert.equal(googleLogin.status, 200);
+    assert.equal(loginPayload.user.id, existingUser.id);
+    assert.equal(loginPayload.user.name, "Existing Account");
+    assert.equal(loginPayload.welcomeEmail, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(dataFile, "utf8")).users.length, 1);
+
+    const invalidCredential = await postJson("/api/auth/google", { credential: "invalid-token" });
+    assert.equal(invalidCredential.status, 401);
+
+    googleIdentity.email_verified = false;
+    const unverifiedEmail = await postJson("/api/auth/google", { credential: "signed-google-credential" });
+    assert.equal(unverifiedEmail.status, 401);
+});
+
+test("Google sign-in reports when Google OAuth is not configured", async () => {
+    const unconfiguredServer = createServer({
+        dataFile: path.join(directory, "unconfigured-accounts.json"),
+        googleClientId: ""
+    });
+    await new Promise((resolve) => unconfiguredServer.listen(0, "127.0.0.1", resolve));
+    const unconfiguredUrl = `http://127.0.0.1:${unconfiguredServer.address().port}`;
+    try {
+        const config = await fetch(`${unconfiguredUrl}/api/auth/google/config`);
+        assert.deepEqual(await config.json(), { clientId: null });
+        const response = await fetch(`${unconfiguredUrl}/api/auth/google`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ credential: "signed-google-credential" })
+        });
+        assert.equal(response.status, 503);
+    } finally {
+        unconfiguredServer.closeAllConnections();
+        await new Promise((resolve, reject) => unconfiguredServer.close((error) => error ? reject(error) : resolve()));
+    }
 });
 
 test("authenticated sessions survive a server restart and logout revokes them", async () => {

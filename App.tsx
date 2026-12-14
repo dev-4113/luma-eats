@@ -4,7 +4,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -145,6 +145,7 @@ function formatPrice(amount: number) {
 }
 
 type ApiPayload = {
+  clientId?: string | null;
   user?: {
     name: string;
     email: string;
@@ -156,6 +157,72 @@ type ApiPayload = {
   };
   error?: string;
 };
+
+type GoogleCredentialResponse = {
+  credential: string;
+};
+
+type GoogleIdentityApi = {
+  initialize: (options: {
+    client_id: string;
+    callback: (response: GoogleCredentialResponse) => void;
+  }) => void;
+  renderButton: (
+    parent: HTMLElement,
+    options: {
+      theme: 'outline';
+      size: 'large';
+      text: 'continue_with';
+      shape: 'rectangular';
+      width: number;
+    },
+  ) => void;
+};
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        id?: GoogleIdentityApi;
+      };
+    };
+  }
+}
+
+let googleIdentityScriptPromise: Promise<void> | null = null;
+
+function loadGoogleIdentity() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.reject(new Error('Google sign-in is available on the website only.'));
+  }
+  if (window.google?.accounts?.id) {
+    return Promise.resolve();
+  }
+  if (googleIdentityScriptPromise) {
+    return googleIdentityScriptPromise;
+  }
+
+  googleIdentityScriptPromise = new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => {
+      if (window.google?.accounts?.id) {
+        resolve();
+        return;
+      }
+      googleIdentityScriptPromise = null;
+      reject(new Error('Google sign-in did not finish loading. Please try again.'));
+    };
+    script.onerror = () => {
+      googleIdentityScriptPromise = null;
+      reject(new Error('Could not load Google sign-in. Check your connection and try again.'));
+    };
+    document.head.appendChild(script);
+  });
+  return googleIdentityScriptPromise;
+}
 
 async function recipeApi(path: string, options: RequestInit = {}): Promise<ApiPayload> {
   const baseUrl = getRecipeWebsiteUrl();
@@ -204,6 +271,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authBusy, setAuthBusy] = useState(false);
   const [authMode, setAuthMode] = useState<AuthMode>('login');
+  const [googleClientId, setGoogleClientId] = useState<string | null>(null);
   const [authError, setAuthError] = useState('');
   const [signupNotice, setSignupNotice] = useState('');
   const [profileError, setProfileError] = useState('');
@@ -223,6 +291,7 @@ export default function App() {
   const [locationBusy, setLocationBusy] = useState(false);
   const float = useRef(new Animated.Value(0)).current;
   const entrance = useRef(new Animated.Value(0)).current;
+  const authRequestInProgress = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -466,6 +535,9 @@ export default function App() {
   };
 
   const submitAuth = async () => {
+    if (authRequestInProgress.current) {
+      return;
+    }
     if (!email.trim() || !password) {
       setAuthError('Enter your email and password to continue.');
       return;
@@ -478,6 +550,7 @@ export default function App() {
       setAuthError('Enter your name and choose a password with at least 8 characters.');
       return;
     }
+    authRequestInProgress.current = true;
     setAuthBusy(true);
     setAuthError('');
     try {
@@ -511,9 +584,98 @@ export default function App() {
     } catch (error) {
       setAuthError(accountErrorMessage(error));
     } finally {
+      authRequestInProgress.current = false;
       setAuthBusy(false);
     }
   };
+
+  const signInWithGoogle = useCallback(async (credential: string) => {
+    if (!credential || authRequestInProgress.current) {
+      return;
+    }
+    authRequestInProgress.current = true;
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const result = await recipeApi('/api/auth/google', {
+        method: 'POST',
+        body: JSON.stringify({ credential }),
+      });
+      if (!result.user) {
+        throw new Error('The account server returned an invalid response.');
+      }
+      setName(result.user.name);
+      setEmail(result.user.email);
+      setAddress(result.user.address || 'Banjara Hills, Hyderabad, Telangana');
+      setAvatarDataUrl(result.user.avatarDataUrl ?? null);
+      setSignedIn(true);
+      setAuthError('');
+      setSignupNotice(result.welcomeEmail?.status === 'sent'
+        ? 'Welcome! A greeting email is on its way to your inbox.'
+        : result.welcomeEmail?.status === 'not-configured'
+          ? 'Account created. Greeting emails are not configured yet.'
+          : result.welcomeEmail?.status === 'failed'
+            ? 'Account created, but the greeting email could not be sent.'
+            : '');
+    } catch (error) {
+      setAuthError(accountErrorMessage(error));
+    } finally {
+      authRequestInProgress.current = false;
+      setAuthBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web') {
+      return;
+    }
+    let active = true;
+    recipeApi('/api/auth/google/config')
+      .then(async (result) => {
+        if (!active || !result.clientId) {
+          return;
+        }
+        await loadGoogleIdentity();
+        if (active) {
+          setGoogleClientId(result.clientId);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAuthError(accountErrorMessage(error));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !googleClientId || authLoading || signedIn) {
+      return;
+    }
+    const googleIdentity = window.google?.accounts?.id;
+    const button = document.getElementById('google-signin-button');
+    if (!googleIdentity || !button) {
+      queueMicrotask(() => {
+        setAuthError('Google sign-in did not finish loading. Please refresh and try again.');
+      });
+      return;
+    }
+    googleIdentity.initialize({
+      client_id: googleClientId,
+      callback: ({ credential }) => {
+        void signInWithGoogle(credential);
+      },
+    });
+    googleIdentity.renderButton(button, {
+      theme: 'outline',
+      size: 'large',
+      text: 'continue_with',
+      shape: 'rectangular',
+      width: Math.max(120, Math.floor(button.clientWidth)),
+    });
+  }, [authLoading, googleClientId, signedIn, signInWithGoogle]);
 
   const signOut = async () => {
     try {
@@ -701,6 +863,16 @@ export default function App() {
                         </>
                       )}
                     </Pressable>
+                    {Platform.OS === 'web' && googleClientId && (
+                      <>
+                        <View style={styles.googleDivider}>
+                          <View style={styles.googleDividerLine} />
+                          <Text style={styles.googleDividerText}>or continue with</Text>
+                          <View style={styles.googleDividerLine} />
+                        </View>
+                        <View nativeID="google-signin-button" style={styles.googleSignInButton} />
+                      </>
+                    )}
                     <Text style={styles.authDisclaimer}>
                       Your account is shared with The Gathered Table recipe website.
                     </Text>
@@ -2795,6 +2967,28 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 11,
     fontWeight: '700',
+  },
+  googleDivider: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 16,
+    marginBottom: 10,
+  },
+  googleDividerLine: {
+    height: 1,
+    flex: 1,
+    backgroundColor: '#E5E0D9',
+  },
+  googleDividerText: {
+    color: colors.muted,
+    fontSize: 10,
+  },
+  googleSignInButton: {
+    width: '100%',
+    minHeight: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   locationSheet: {
     paddingHorizontal: 23,

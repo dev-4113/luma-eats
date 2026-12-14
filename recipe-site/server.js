@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { promisify } = require("node:util");
+const { OAuth2Client } = require("google-auth-library");
 const { createWelcomeEmailSender } = require("./welcome-email");
 
 const scrypt = promisify(crypto.scrypt);
@@ -14,6 +15,7 @@ const MAX_AVATAR_DATA_URL_LENGTH = 700 * 1024;
 const MAX_AVATAR_BYTES = 500 * 1024;
 const PASSWORD_HASH_BYTES = 64;
 const DEFAULT_DELIVERY_ADDRESS = "Banjara Hills, Hyderabad, Telangana";
+const googleOAuthClient = new OAuth2Client();
 
 const recipes = [
     {
@@ -426,6 +428,11 @@ function hashSessionToken(token) {
     return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+async function verifyGoogleIdToken(credential, audience) {
+    const ticket = await googleOAuthClient.verifyIdToken({ idToken: credential, audience });
+    return ticket.getPayload();
+}
+
 function sendFile(response, filePath, contentType) {
     response.writeHead(200, {
         "Content-Type": contentType,
@@ -458,7 +465,9 @@ function createServer({
     recipesFile = path.join(__dirname, "recipes.json"),
     serveExpoWeb = process.env.SERVE_EXPO_WEB === "true",
     webRoot = path.resolve(__dirname, "..", "dist"),
-    welcomeEmailSender = createWelcomeEmailSender()
+    welcomeEmailSender = createWelcomeEmailSender(),
+    googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || "",
+    googleIdTokenVerifier = verifyGoogleIdToken
 } = {}) {
     const accountStore = createAccountStore(dataFile);
     const recipeCatalog = readRecipes(recipesFile);
@@ -580,6 +589,84 @@ function createServer({
             if (url.pathname === "/api/me" && method === "GET") {
                 const user = await getAuthenticatedUser(request);
                 sendJson(response, 200, { user: user ? safeUser(user) : null });
+                return;
+            }
+
+            if (url.pathname === "/api/auth/google/config" && method === "GET") {
+                sendJson(response, 200, { clientId: googleClientId || null });
+                return;
+            }
+
+            if (url.pathname === "/api/auth/google" && method === "POST") {
+                requireSameOrigin(request, allowedOrigins);
+                checkAuthRateLimit(request);
+                if (!googleClientId) {
+                    throw new HttpError(503, "Google sign-in is not configured on this website.");
+                }
+                const body = await readJson(request);
+                const credential = typeof body.credential === "string" ? body.credential.trim() : "";
+                if (!credential || credential.length > 10_000) {
+                    throw new HttpError(400, "Google sign-in did not provide a valid credential.");
+                }
+
+                let identity;
+                try {
+                    identity = await googleIdTokenVerifier(credential, googleClientId);
+                } catch (error) {
+                    console.warn("Google ID token verification failed:", error.message);
+                    throw new HttpError(401, "Google sign-in could not be verified. Please try again.");
+                }
+                const email = typeof identity?.email === "string" ? identity.email.trim().toLowerCase() : "";
+                const name = typeof identity?.name === "string" ? identity.name.trim() : "";
+                if (
+                    typeof identity?.sub !== "string" ||
+                    !identity.sub ||
+                    identity.email_verified !== true ||
+                    email.length > 254 ||
+                    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+                ) {
+                    throw new HttpError(401, "Use a Google account with a verified email address.");
+                }
+
+                let user = await accountStore.findUserByEmail(email);
+                let welcomeEmail;
+                let createdUser = false;
+                if (!user) {
+                    const salt = crypto.randomBytes(16);
+                    const randomPassword = crypto.randomBytes(32);
+                    const hash = await scrypt(randomPassword, salt, PASSWORD_HASH_BYTES);
+                    user = {
+                        id: crypto.randomUUID(),
+                        name: name.slice(0, 80) || email.split("@")[0].slice(0, 80),
+                        email,
+                        passwordSalt: salt.toString("hex"),
+                        passwordHash: hash.toString("hex"),
+                        favorites: [],
+                        address: DEFAULT_DELIVERY_ADDRESS,
+                        avatarDataUrl: null
+                    };
+                    try {
+                        await accountStore.createUser(user);
+                        createdUser = true;
+                    } catch (error) {
+                        if (error.code !== "EMAIL_EXISTS" && error.code !== "23505") {
+                            throw error;
+                        }
+                        user = await accountStore.findUserByEmail(email);
+                        if (!user) {
+                            throw error;
+                        }
+                    }
+                }
+
+                await setSession(user, response);
+                if (createdUser) {
+                    welcomeEmail = await welcomeEmailSender(user);
+                }
+                sendJson(response, 200, {
+                    user: safeUser(user),
+                    ...(welcomeEmail ? { welcomeEmail } : {})
+                });
                 return;
             }
 
